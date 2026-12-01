@@ -1,5 +1,5 @@
 {
-  "catalog_version": "2026-10-02a",
+  "catalog_version": "2026-11-30a",
   "_comment": [
     "GGUF artifacts a node may serve. Data, not code: adding a model to the",
     "fleet is a catalog change plus a signed daemon release, so the set of",
@@ -70,6 +70,59 @@
       "context": 8192,
       "note": "Apache-2.0 (Qwen/Qwen3-30B-A3B-GGUF @ e4d4bafdfb96a411a163846265362aceb0b9c63a, LICENSE sha256 5de36594...; docs/K8_MODELS_E3_2026-10-27.md). SERVE ONLY (F-1..F-3, auditor 2026-10-28 12:28Z): never pre-warmed, never advertised, never loaded for a job; staged by the serve duty only for a verified serve plan naming this sha. 18,556,685,824 B. min_ram_gb is provisional until the K7 peak RSS on 187.",
       "url": "https://huggingface.co/Qwen/Qwen3-30B-A3B-GGUF/resolve/e4d4bafdfb96a411a163846265362aceb0b9c63a/Qwen3-30B-A3B-Q4_K_M.gguf",
+      "serve_only": true
+    },
+    {
+      "model_id": "meshembed/qwen3.5-0.8b-q4_0",
+      "file": "Qwen_Qwen3.5-0.8B-Q4_0.gguf",
+      "sha256": "407c9dec5a813ebe4ed381e26b9b04f62b9041ea96f1a054ff9aa67c2fe46b36",
+      "size_mb": 513,
+      "min_ram_gb": 2.0,
+      "context": 8192,
+      "note": "Apache-2.0 (bartowski/Qwen_Qwen3.5-0.8B-GGUF @ f36b1ea4, Q4_0; base Qwen/Qwen3.5-0.8B @ 2fc06364 ships the LICENSE, mirrored beside the file). SERVE ONLY. MEASURED 2026-11-29 (CAT-2 batch A sitting 1, Dell .151 i5-4590S, llama-server 460677e0, -c 8192 --parallel 2 -t 2): peak 846 MiB; cold read 58 tok/s, decode 17.8-19.2 tok/s (2 threads, this host). Thinks by default: served only with enable_thinking=false. Task quality NOT measured.",
+      "url": "https://huggingface.co/bartowski/Qwen_Qwen3.5-0.8B-GGUF/resolve/f36b1ea49a332ede8fe5f389bbf5b3575ef71f48/Qwen_Qwen3.5-0.8B-Q4_0.gguf",
+      "serve_only": true,
+      "chat_template_kwargs": {
+        "enable_thinking": false
+      }
+    },
+    {
+      "model_id": "meshembed/qwen3.5-2b-q4_0",
+      "file": "Qwen_Qwen3.5-2B-Q4_0.gguf",
+      "sha256": "91c102fc9a86de80e427057ee938e1e34fcaf3bba956b7296e252406e05f36f6",
+      "size_mb": 1237,
+      "min_ram_gb": 2.75,
+      "context": 8192,
+      "note": "Apache-2.0 (bartowski/Qwen_Qwen3.5-2B-GGUF @ 7d266954, Q4_0; base Qwen/Qwen3.5-2B @ 15852e8c ships the LICENSE, mirrored beside the file). SERVE ONLY. MEASURED 2026-11-29 (CAT-2 batch A sitting 1, Dell .151, same conditions as the 0.8B): peak 1549 MiB; cold read 24 tok/s, decode 9.2-10.0 tok/s. Thinks by default: served only with enable_thinking=false. Task quality NOT measured.",
+      "url": "https://huggingface.co/bartowski/Qwen_Qwen3.5-2B-GGUF/resolve/7d26695454df6de5fbcce2e58681e62dae06ce43/Qwen_Qwen3.5-2B-Q4_0.gguf",
+      "serve_only": true,
+      "chat_template_kwargs": {
+        "enable_thinking": false
+      }
+    },
+    {
+      "model_id": "meshembed/smollm3-3b-q4_0",
+      "file": "HuggingFaceTB_SmolLM3-3B-Q4_0.gguf",
+      "sha256": "1e0e56d458e6b6d5ea18d0e5fe598cca252450308f1648afab49984fceae47da",
+      "size_mb": 1728,
+      "min_ram_gb": 3.5,
+      "context": 8192,
+      "note": "Apache-2.0, card-only (publisher's model page HuggingFaceTB/SmolLM3-3B @ a07cc9a0), no LICENSE file in either repo; operator decision 2026-11-29T18:34Z \"smollm3 ok\"; the standard Apache-2.0 text is mirrored beside the file. GGUF bartowski/HuggingFaceTB_SmolLM3-3B-GGUF @ 86b3536e, Q4_0. SERVE ONLY. MEASURED 2026-11-29 (CAT-2 batch A sitting 1, Dell .151, same conditions): peak 2466 MiB; cold read 12 tok/s, decode 5.2-6.4 tok/s. Its chat template adds about 250 prompt tokens to EVERY request (256 for a one-sentence ask, against 18 for Qwen3.5), so less of the context is left for the caller. Thinks by default: served only with enable_thinking=false. Task quality NOT measured.",
+      "url": "https://huggingface.co/bartowski/HuggingFaceTB_SmolLM3-3B-GGUF/resolve/86b3536ed1ca0dcb4716745642db4e6804bf3d32/HuggingFaceTB_SmolLM3-3B-Q4_0.gguf",
+      "serve_only": true,
+      "chat_template_kwargs": {
+        "enable_thinking": false
+      }
+    },
+    {
+      "model_id": "meshembed/gemma-4-e2b-it-q4_0",
+      "file": "gemma-4-E2B_q4_0-it.gguf",
+      "sha256": "fa401b55b07ee70a54c6dae3903c783a6e65064312529ea57175cb5f8dec6634",
+      "size_mb": 3194,
+      "min_ram_gb": 4.75,
+      "context": 8192,
+      "note": "Apache-2.0 by the publisher's own pages (gemma.ai/resources/terms/ points Gemma 4 to gemma.ai/resources/apache-2/, the unmodified Apache 2.0 text; auditor read 2026-11-29T14:20:34Z); no LICENSE file in either repo at the pins (G4-2); the Apache-2.0 text is mirrored beside the file. GGUF google/gemma-4-E2B-it-qat-q4_0-gguf @ 675cff42 (the publisher's own Q4_0; text file only, no mmproj). SERVE ONLY. MEASURED 2026-11-29 (CAT-2 batch A sitting 2, Dell .151, same conditions): peak 3831 MiB; cold read 17.9 tok/s, decode 7.3-8.5 tok/s. Does not think by default: no template switch needed. Task quality NOT measured.",
+      "url": "https://huggingface.co/google/gemma-4-E2B-it-qat-q4_0-gguf/resolve/675cff42a74c774d6cb76f76d8eacb49b48c9b93/gemma-4-E2B_q4_0-it.gguf",
       "serve_only": true
     }
   ]

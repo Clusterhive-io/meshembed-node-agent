@@ -245,18 +245,42 @@ Step "Install meshembed-node Python package"
 # user steps), so take the process that launched this script -- the daemon runs
 # `powershell -File <installer>` -- if that interpreter imports meshembed_node. Otherwise
 # `python`, as before. The probes print nothing (strict-mode PS and native stderr).
+# 0.3.88 (Windows self-update, DESIGN_WIN_SELFUPDATE_PYTHONW Rev 2, WS-1/WS-3): the daemon runs under pythonw.exe (GUI subsystem). PowerShell's call
+# operator does not wait for a GUI-subsystem program and leaves $LASTEXITCODE stale, so every `& $NodePython ...` below would be unreliable (v0.3.87
+# self-update on 160: the verify helper was deleted before pythonw opened it). The SAME interpreter's console twin sits beside it: python.exe (same
+# site-packages). Resolve it BEFORE any call. No sibling = refuse with a closed word; never continue with pythonw.
+function Resolve-ConsoleInterpreter {
+    param([string]$Exe)
+    if ((Split-Path $Exe -Leaf) -ieq "pythonw.exe") {
+        $sib = Join-Path (Split-Path -Parent $Exe) "python.exe"
+        if (Test-Path -LiteralPath $sib) { return $sib }
+        return ""
+    }
+    return $Exe
+}
 $NodePython = "python"
 if ($env:MESHEMBED_DAEMON_PYTHON -and (Test-Path $env:MESHEMBED_DAEMON_PYTHON)) {
-    $NodePython = $env:MESHEMBED_DAEMON_PYTHON
+    $consoleExe = Resolve-ConsoleInterpreter $env:MESHEMBED_DAEMON_PYTHON
+    if (-not $consoleExe) { throw "console_interpreter_missing: the daemon runs $env:MESHEMBED_DAEMON_PYTHON and no python.exe sits beside it - aborting install" }
+    $NodePython = $consoleExe
+    if ($consoleExe -ne $env:MESHEMBED_DAEMON_PYTHON) { Info "Self-update: using console interpreter $consoleExe" }
 } elseif ($env:MESHEMBED_PACKAGE_URL) {
+    $parentExe = $null
     try {
         $parentPid = (Get-CimInstance Win32_Process -Filter "ProcessId=$PID" -ErrorAction Stop).ParentProcessId
         $parentExe = (Get-CimInstance Win32_Process -Filter "ProcessId=$parentPid" -ErrorAction Stop).ExecutablePath
-        if ($parentExe -and ((Split-Path $parentExe -Leaf) -like "python*.exe")) {
-            & $parentExe -c "import importlib.util,sys; sys.exit(0 if importlib.util.find_spec('meshembed_node') else 1)"
-            if ($LASTEXITCODE -eq 0) { $NodePython = $parentExe }
-        }
     } catch { }
+    if ($parentExe -and ((Split-Path $parentExe -Leaf) -like "python*.exe")) {
+        $consoleExe = Resolve-ConsoleInterpreter $parentExe
+        if (-not $consoleExe) { throw "console_interpreter_missing: the daemon runs $parentExe and no python.exe sits beside it - aborting install" }
+        try {
+            & $consoleExe -c "import importlib.util,sys; sys.exit(0 if importlib.util.find_spec('meshembed_node') else 1)"
+            if ($LASTEXITCODE -eq 0) {
+                $NodePython = $consoleExe
+                if ($consoleExe -ne $parentExe) { Info "Self-update: using console interpreter $consoleExe" }
+            }
+        } catch { }
+    }
 }
 if ($NodePython -ne "python") { Info "Self-update: the daemon runs $NodePython" }
 
@@ -269,7 +293,7 @@ if ($NodePython -ne "python") { Info "Self-update: the daemon runs $NodePython" 
 # were already on, forever, with no error. PACKAGE_SOURCE is kept as an alias so
 # a node still running an older daemon keeps working.
 # Fallback only for a bare `irm | iex` install; OTA passes MESHEMBED_RELEASE_TAG.
-$ReleaseTag = if ($env:MESHEMBED_RELEASE_TAG) { $env:MESHEMBED_RELEASE_TAG } else { "v0.3.87" }
+$ReleaseTag = if ($env:MESHEMBED_RELEASE_TAG) { $env:MESHEMBED_RELEASE_TAG } else { "v0.3.88" }
 $PackageSource = if ($env:MESHEMBED_PACKAGE_URL) {
     $env:MESHEMBED_PACKAGE_URL
 } elseif ($env:MESHEMBED_PACKAGE_SOURCE) {
@@ -371,10 +395,27 @@ try:
 except (InvalidSignature, ValueError):
     print("INVALID", file=sys.stderr); sys.exit(1)
 '@ | Set-Content -Path $verifyPy -Encoding ASCII
-        & $VerifyPython $verifyPy $SumsPath $SigPath $ReleasePubKeyHex
-        $sigRc = $LASTEXITCODE
-        Remove-Item $verifyPy -ErrorAction SilentlyContinue
-        if ($sigRc -ne 0) { throw "release signature verification FAILED - aborting install" }
+        # 0.3.88 (WS-4/WS-5): the verify runs as a WAITED process whose ExitCode is read (never a bare `&` and a raw $LASTEXITCODE), every
+        # argument quoted by hand (Start-Process joins -ArgumentList with spaces; $ReleasePubKeyHex is TWO space-separated keys during a rotation and
+        # %TEMP% may contain a space), stderr captured to a file and logged on failure, and the helper removed only after the process has exited.
+        if (-not (Test-Path -LiteralPath $verifyPy)) { throw "verifier_helper_missing: $verifyPy was not written - aborting install" }
+        Info "verifier helper written: $verifyPy"
+        $verifyErr = Join-Path $env:TEMP "meshembed_verify_sums.err"
+        $verifyOut = Join-Path $env:TEMP "meshembed_verify_sums.out"
+        $verifyArgs = '"{0}" "{1}" "{2}" "{3}"' -f $verifyPy, $SumsPath, $SigPath, $ReleasePubKeyHex
+        $vp = Start-Process -FilePath $VerifyPython -ArgumentList $verifyArgs -Wait -PassThru -NoNewWindow -RedirectStandardError $verifyErr -RedirectStandardOutput $verifyOut
+        $vp.WaitForExit()                                  # belt and braces: -Wait with -PassThru can leave ExitCode unset on PS 5.1 until the handle is cached
+        $null = $vp.Handle
+        $sigRc = $vp.ExitCode
+        $verifyErrText = ""
+        if (Test-Path -LiteralPath $verifyErr) { $verifyErrText = (Get-Content -LiteralPath $verifyErr -Raw -ErrorAction SilentlyContinue) }
+        Remove-Item $verifyPy, $verifyErr, $verifyOut -ErrorAction SilentlyContinue
+        if ($null -eq $sigRc) { throw "verifier_exit_unknown: the verifier returned no exit code - aborting install" }
+        if ($sigRc -isnot [int] -or $sigRc -ne 0) {
+            if ($verifyErrText) { Info "verifier stderr: $($verifyErrText.Trim())" }
+            throw "release signature verification FAILED (verifier exit code $sigRc) - aborting install"
+        }
+        Info "verifier exit code: $sigRc"
         Info "release signature valid"
 
         # Bind the pip TARBALL to the now-authenticated SHA256SUMS. Verifying the

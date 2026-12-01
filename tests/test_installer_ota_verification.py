@@ -28,7 +28,8 @@ def test_verification_prefers_the_daemons_own_interpreter():
     assert '"$_VERIFY_PY" - "$TMPSIG/SHA256SUMS"' in sh
     assert 'CANDIDATES=("${MESHEMBED_DAEMON_PYTHON:-}" "$DAEMON_PY_FOUND" "${CANDIDATES[@]}")' in _src("install-mac.sh")
     ps = _src("install.ps1")
-    assert "$env:MESHEMBED_DAEMON_PYTHON" in ps and "& $VerifyPython $verifyPy" in ps
+    assert "$env:MESHEMBED_DAEMON_PYTHON" in ps and "$VerifyPython = $NodePython" in ps
+    assert "Start-Process -FilePath $VerifyPython" in ps         # 0.3.88: the verify is a WAITED process on the daemon's own (console) interpreter
     worker = (ROOT / "meshembed_node" / "worker.py").read_text()
     assert 'env["MESHEMBED_DAEMON_PYTHON"] = _sys.executable' in worker
 

@@ -72,8 +72,12 @@ def test_the_v0378_catalogue_is_unchanged_and_the_shape_stays_strict(tmp_path):
     shipped = llm.load_catalog()                                         # the real llm_catalog.json of this tree
     assert shipped and all(not s.serve_only for s in shipped.values())
     full = llm.load_catalog(include_serve_only=True)
-    # v0.3.79 ships exactly ONE serve-only entry: Qwen3-30B-A3B at the K8 pin and the pinned upstream revision
-    assert set(full) - set(shipped) == {"meshembed/qwen3-30b-a3b-q4"}
+    # v0.3.79 shipped exactly ONE serve-only entry: Qwen3-30B-A3B at the K8 pin and the pinned upstream revision.
+    # CAT-2 batch A (2026-11-30a) adds four more serve-only entries (the lab-measured Qwen3.5 0.8B / 2B, SmolLM3 3B, Gemma 4 E2B);
+    # the set is pinned by name so a fifth cannot appear unreviewed.
+    assert set(full) - set(shipped) == {
+        "meshembed/qwen3-30b-a3b-q4", "meshembed/qwen3.5-0.8b-q4_0", "meshembed/qwen3.5-2b-q4_0",
+        "meshembed/smollm3-3b-q4_0", "meshembed/gemma-4-e2b-it-q4_0"}
     q = full["meshembed/qwen3-30b-a3b-q4"]
     assert q.serve_only and q.sha256 == "0d003f6662faee786ed5da3e31b29c978de5ae5d275c8794c606a7f3c01aa8f5"
     assert "/resolve/e4d4bafdfb96a411a163846265362aceb0b9c63a/" in q.url and q.file == "Qwen3-30B-A3B-Q4_K_M.gguf"
