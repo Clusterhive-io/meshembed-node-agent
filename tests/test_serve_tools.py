@@ -216,16 +216,69 @@ def test_serve_once_uses_tools_only_when_the_router_marks_it(monkeypatch, tmp_pa
         assert posts[-1][1].get("tool_calls") == (3 if marker is True else None)
 
 
+# The documented caps, written out HERE on purpose (not read from serve_tools): the test's inputs are fixed, so raising either cap in the code
+# makes a 'beyond' table appear and the test fail (auditor R3 negative controls). A deliberate change of a cap changes these two lines.
+MESSAGES_CAP = 200
+CHARS_CAP = E.TABLE_MAX_BLOCKS * E.TABLE_MAX_BYTES + 64 * 1024
+
+
 def test_fence_scan_is_linear():
-    """auditor 07:30Z FIX 1: the daemon scans request text outside the child; 1 MiB of unclosed fences < 0.5 s."""
+    """auditor 07:30Z FIX 1 (reworked 11-25, auditor R3): the daemon scans request text outside the child, and SCAN_MESSAGES and SCAN_CHARS
+    BOUND THE WORK. A wall-clock limit proved that only on a fast machine (it failed four times on a slow runner, and on the developer host
+    itself, with the code unchanged), so the bound is proved by WHAT IS SCANNED: a valid table beyond either cap is not extracted, a valid
+    table inside both is. Each input is shown to be sensitive to its cap (raising the cap makes the table appear), so the test cannot pass
+    by accident. One generous absolute ceiling stays, as a hang guard only."""
     import time
+    table = "```csv\na\n1\n```\n"
+    plain = {"role": "user", "content": "x"}
+
+    def tbl(text):
+        return [{"role": "user", "content": text}]
+
+    t0 = time.monotonic()
+
+    # 1) messages: a table in the last SCAN_MESSAGES-th message is found, one in the next message is not
+    inside = [dict(plain) for _ in range(MESSAGES_CAP - 1)] + tbl(table)
+    beyond = [dict(plain) for _ in range(MESSAGES_CAP)] + tbl(table)
+    assert S.extract_tables(inside) == ["a\n1\n"]
+    assert S.extract_tables(beyond) == []
+
+    # 2) characters: a table that starts inside SCAN_CHARS is found, one that starts beyond it is not
+    filler_line = "q" * 79 + "\n"
+    far = filler_line * (CHARS_CAP // 80 + 2)
+    assert len(far) > CHARS_CAP
+    assert S.extract_tables(tbl(filler_line * 10 + table)) == ["a\n1\n"]
+    assert S.extract_tables(tbl(far + table)) == []
+
+    # 3) the worst inputs the old timing test used: 1 MiB of unclosed fences is no table at all; fifty messages of one closed block each
+    #    over the byte cap are kept as None (a call on them gets table_too_large), capped at TABLE_MAX_BLOCKS
     hostile = "```csv\n" * (1024 * 1024 // 7)
-    t0 = time.monotonic()
-    assert S.extract_tables([{"role": "user", "content": hostile}]) == []
-    assert time.monotonic() - t0 < 0.5
-    t0 = time.monotonic()
-    S.extract_tables([{"role": "user", "content": "```csv\n" + "a,b\n" * 300_000 + "```"}] * 50)
-    assert time.monotonic() - t0 < 2.0                         # SCAN_CHARS + SCAN_MESSAGES bound the work
+    assert S.extract_tables(tbl(hostile)) == []
+    big = "```csv\n" + "a,b\n" * 300_000 + "```"
+    got = S.extract_tables(tbl(big) * 50)
+    assert got == [None] * min(50, E.TABLE_MAX_BLOCKS)
+
+    assert time.monotonic() - t0 < 15.0                        # a hang guard, not a speed test
+
+
+def test_fence_scan_caps_are_what_the_test_exercises(monkeypatch):
+    """The caps in the code are the documented ones, and the 'beyond' inputs really sit beyond them: raising either cap (here, by monkeypatch)
+    makes the table appear. (monkeypatch.context(): the autouse fixtures share this test's monkeypatch, so nothing here may call
+    monkeypatch.undo().)"""
+    assert S.SCAN_MESSAGES == MESSAGES_CAP and S.SCAN_CHARS == CHARS_CAP
+    table = "```csv\na\n1\n```\n"
+    plain = {"role": "user", "content": "x"}
+    beyond = [dict(plain) for _ in range(MESSAGES_CAP)] + [{"role": "user", "content": table}]
+    far = ("q" * 79 + "\n") * (CHARS_CAP // 80 + 2) + table
+    assert S.extract_tables(beyond) == []
+    assert S.extract_tables([{"role": "user", "content": far}]) == []
+    with monkeypatch.context() as m:
+        m.setattr(S, "SCAN_MESSAGES", MESSAGES_CAP + 5)
+        assert S.extract_tables(beyond) == ["a\n1\n"]
+    with monkeypatch.context() as m:
+        m.setattr(S, "SCAN_CHARS", len(far) + 10)
+        assert S.extract_tables([{"role": "user", "content": far}]) == ["a\n1\n"]
+    assert S.extract_tables(beyond) == [] and S.extract_tables([{"role": "user", "content": far}]) == []      # restored
 
 
 def test_fence_rules():

@@ -192,3 +192,81 @@ def test_a_hung_engine_after_the_first_token_is_not_hidden_by_keepalives(engine,
     assert time.monotonic() - t0 < 4
     last = frames(calls)[-1]
     assert last["done"] is True and last["ok"] is False and last["code"] == "engine_stalled"
+
+
+# ---- the reader thread and a response closed under it (0.3.88 R2 RF-3: PytestUnhandledThreadExceptionWarning) ----------
+class _ClosedUnderReader:
+    """readline() as http.client behaves when the connection is closed while a reader thread is inside it."""
+
+    def readline(self):
+        raise AttributeError("'NoneType' object has no attribute 'close'")
+
+
+def test_a_response_closed_under_the_reader_is_an_engine_down_event_not_a_thread_exception():
+    import queue
+    q = queue.Queue()
+    errors = []
+    old = threading.excepthook
+    threading.excepthook = lambda args: errors.append(args.exc_value)
+    try:
+        th = threading.Thread(target=SC._sse_reader, args=(_ClosedUnderReader(), q), daemon=True)
+        th.start()
+        th.join(5)
+    finally:
+        threading.excepthook = old
+    assert not th.is_alive()
+    assert errors == [], "the reader thread must not die with an unhandled exception"
+    assert q.get_nowait() == ("error", "engine_down")
+    assert q.empty()
+
+
+class _Lines:
+    def __init__(self, *lines):
+        self.lines = list(lines)
+
+    def readline(self):
+        return self.lines.pop(0) if self.lines else b""
+
+
+def _read(*lines):
+    import queue
+    q = queue.Queue()
+    SC._sse_reader(_Lines(*lines), q)
+    return q.get_nowait()
+
+
+def test_a_malformed_event_is_an_engine_error():
+    assert _read(b"data: {not json}\n") == ("error", "engine_error")
+
+
+def test_a_well_formed_event_of_the_wrong_shape_is_an_engine_error_not_a_dead_engine():
+    """Auditor 2026-12-01T05:11:58Z: the closed-stream catch covers readline() ONLY; a wrong-shape event must not read as engine_down."""
+    assert _read(b"data: [1]\n") == ("error", "engine_error")
+    assert _read(b'data: "x"\n') == ("error", "engine_error")
+    assert _read(b'data: {"choices": [1]}\n') == ("error", "engine_error")
+    assert _read(b'data: {"choices": ["x"]}\n') == ("error", "engine_error")
+
+
+def test_choices_that_is_not_a_list_is_an_engine_error_not_a_thread_exception():
+    """Auditor-2 2026-12-01T06:10:32Z: `for c in ev.get("choices") or []` raised TypeError out of the reader thread for 5 / true."""
+    assert _read(b'data: {"choices": 5}\n') == ("error", "engine_error")
+    assert _read(b'data: {"choices": true}\n') == ("error", "engine_error")
+    assert _read(b'data: {"choices": {}}\n') == ("error", "engine_error")
+
+
+def test_a_usage_only_event_with_no_or_null_choices_is_still_fine():
+    import queue
+    q = queue.Queue()
+    SC._sse_reader(_Lines(b'data: {"usage": {"completion_tokens": 3}}\n', b'data: {"choices": null, "usage": {"prompt_tokens": 1}}\n'), q)
+    assert q.get_nowait() == ("usage", {"completion_tokens": 3}) and q.get_nowait() == ("usage", {"prompt_tokens": 1}) and q.get_nowait() == ("eof", None)
+
+
+def test_deep_nesting_is_an_engine_error_not_a_recursion_error_out_of_the_thread():
+    assert _read(b"data: " + b"[" * 100000 + b"\n") == ("error", "engine_error")
+
+
+def test_a_non_dict_delta_is_ignored_not_a_crash():
+    import queue
+    q = queue.Queue()
+    SC._sse_reader(_Lines(b'data: {"choices": [{"delta": [1], "finish_reason": "stop"}]}\n'), q)
+    assert q.get_nowait() == ("finish", "stop") and q.get_nowait() == ("eof", None)

@@ -1852,7 +1852,26 @@ def _heartbeat_payload(cfg: Config) -> Dict[str, Any]:
             p["limits_applied"] = applied
     except Exception as exc:                      # never let the report stop the heartbeat
         log.debug("limits report failed: %s", type(exc).__name__)
+    try:                                          # P2 phase 2: the machine's own four numbers (a desktop only; see telemetry.py)
+        from . import telemetry
+        blk = telemetry.block(_is_laptop, _battery_report, _GATE, cfg.backend_url)
+        if blk is not None:
+            p["telemetry"] = blk
+    except Exception as exc:                      # telemetry can never stop or change a heartbeat
+        log.debug("telemetry omitted: %s", type(exc).__name__)
     return p
+
+
+def _post_heartbeat(cfg: Config) -> dict:
+    """POST one heartbeat and note its round trip for the NEXT beat's telemetry (the note never raises and never changes the answer)."""
+    t0 = time.monotonic()
+    resp = _post(cfg.backend_url, "/node_heartbeat", _heartbeat_payload(cfg), cfg.api_key)
+    try:
+        from . import telemetry
+        telemetry.note_rtt(time.monotonic() - t0)
+    except Exception:
+        pass
+    return resp
 
 
 def _sync_io_limits(limits: Optional[Dict[str, Any]]) -> None:
@@ -1912,7 +1931,7 @@ def _fetch_limits_now(cfg: Config) -> bool:
     if not _LIMITS_FETCH_LOCK.acquire(blocking=False):
         return False                               # another worker is asking right now; the caller waits and retries
     try:
-        resp = _post(cfg.backend_url, "/node_heartbeat", _heartbeat_payload(cfg), cfg.api_key)
+        resp = _post_heartbeat(cfg)
         if isinstance(resp, dict) and "resource_limits" in resp:
             _HB_LIMITS = resp.get("resource_limits") or {}
             _sync_io_limits(_HB_LIMITS)
@@ -1945,7 +1964,7 @@ def _heartbeat_loop(cfg: Config) -> None:
         if _sleep_or_drain(wait):
             return
         try:
-            resp = _post(cfg.backend_url, "/node_heartbeat", _heartbeat_payload(cfg), cfg.api_key)
+            resp = _post_heartbeat(cfg)
             if isinstance(resp, dict) and "resource_limits" in resp:
                 global _HB_LIMITS
                 _HB_LIMITS = resp.get("resource_limits") or {}

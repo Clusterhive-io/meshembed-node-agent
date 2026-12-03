@@ -72,7 +72,14 @@ def _sse_reader(resp, q: "queue.Queue") -> None:
     ("error", code). Text goes only into the queue, never into a log."""
     try:
         while True:
-            line = resp.readline()
+            try:
+                line = resp.readline()
+            except AttributeError:
+                # The caller closed the response while this thread was inside readline(): http.client then reads a file object
+                # that has just become None ('NoneType' object has no attribute 'close'). The same event as a dropped engine;
+                # only readline() is covered, so a wrong-shape EVENT below is never reported as a dead engine (0.3.88 R2, RF-3).
+                q.put(("error", "engine_down"))
+                return
             if not line:
                 q.put(("eof", None))
                 return
@@ -85,11 +92,24 @@ def _sse_reader(resp, q: "queue.Queue") -> None:
                 return
             try:
                 ev = json.loads(data)
-            except ValueError:
+            except (ValueError, RecursionError):                   # deep nesting raises RecursionError (not a ValueError): same answer
                 q.put(("error", "engine_error"))
                 return
-            for c in ev.get("choices") or []:
-                t = (c.get("delta") or {}).get("content")
+            if not isinstance(ev, dict):                          # well-formed JSON of the wrong shape is an engine error
+                q.put(("error", "engine_error"))
+                return
+            choices = ev.get("choices")
+            if choices is None:                                   # a usage-only event carries no choices: fine
+                choices = []
+            if not isinstance(choices, list):                     # {"choices": 5} / true / {} is a wrong-shape event, not a crash
+                q.put(("error", "engine_error"))
+                return
+            for c in choices:
+                if not isinstance(c, dict):
+                    q.put(("error", "engine_error"))
+                    return
+                delta = c.get("delta")
+                t = (delta if isinstance(delta, dict) else {}).get("content")
                 if isinstance(t, str) and t:
                     q.put(("piece", t))
                 if c.get("finish_reason") in FINISH_REASONS:

@@ -148,3 +148,16 @@ def _stage_cache_root_is_never_the_real_one(tmp_path, monkeypatch):
         return
     monkeypatch.setattr(split_launch, "STAGE_CACHE_ROOT", tmp_path / "stage-cache-root")
     monkeypatch.setattr(split_launch, "STATE_DIR", tmp_path / "split-launch-state")
+
+
+@pytest.fixture(autouse=True)
+def _telemetry_is_off_unless_a_test_turns_it_on(monkeypatch):
+    """P2 phase 2: the heartbeat's telemetry block depends on what the TEST HOST is (a desktop sends one, a laptop does not), so no
+    other test may see it: the owner's switch is off for every test, and the collector's own tests turn it on explicitly."""
+    monkeypatch.setenv("MESHEMBED_NODE_TELEMETRY", "0")
+    try:
+        from meshembed_node import telemetry
+        telemetry.reset()
+    except Exception:                      # a test collection that cannot import the package keeps working
+        pass
+    yield
