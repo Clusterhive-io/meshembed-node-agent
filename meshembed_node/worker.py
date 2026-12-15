@@ -421,6 +421,15 @@ def _headers(api_key: str) -> Dict[str, str]:
     return {"X-API-Key": api_key, "Content-Type": "application/json"}
 
 
+def _post_dated(base: str, path: str, payload: dict, api_key: str, timeout: int = 60):
+    """P-3 (auditor-3 05:05:15Z): like _post, but also returns the response's Date header and the local time the response
+    arrived. Used ONLY for the probe's plan fetch, so the skew check reads the Date from the same response that carried the plan."""
+    resp = requests.post(f"{base}{path}", json=payload, headers=_headers(api_key), timeout=timeout)
+    arrived = time.time()
+    resp.raise_for_status()
+    return resp.json(), resp.headers.get("Date"), arrived
+
+
 def _post(base: str, path: str, payload: dict, api_key: str, timeout: int = 60) -> dict:
     resp = requests.post(
         f"{base}{path}", json=payload, headers=_headers(api_key), timeout=timeout
@@ -1831,7 +1840,7 @@ def _start_serve_duty(cfg: Config) -> str:
     try:
         duty = SDY.ServeDuty(cfg.node_id, node_post, gate=lambda: _gate_reason(_SERVE_LIMITS),
                              paused=_serve_paused, stage=SDY.stage_from_catalogue,
-                             model_id_for=SDY.model_id_from_catalogue)
+                             model_id_for=SDY.model_id_from_catalogue, staging=SDY.STAGING)   # SERVE-DISK-1 P1
         threading.Thread(target=duty.run, args=(_DRAIN,), name="meshembed-serve", daemon=True).start()
         _SERVE_DUTY = duty
         return "started"
@@ -2666,6 +2675,7 @@ def run(cfg: Config) -> None:
             target=_probe.loop,
             args=(lambda path, payload: _post(cfg.backend_url, path, payload, cfg.api_key, timeout=30),
                   cfg.node_id, _DRAIN),
+            kwargs={"post_dated": lambda path, payload: _post_dated(cfg.backend_url, path, payload, cfg.api_key, timeout=30)},
             name="meshembed-split-probe", daemon=True,
         ).start()
 

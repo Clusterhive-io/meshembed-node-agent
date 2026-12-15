@@ -1,0 +1,35 @@
+{
+ "_note": "TEST-ONLY golden vector for a LANPROBE plan (kind lanprobe, WG-ALWAYS P1, 2026-12-09): the same test key as split_plan_golden.json; members are only {node_id, lan_addr}; every other body field is null. The batch and serve golden files are unchanged byte-for-byte. Never trusted outside tests.",
+ "canonical": "{\"coordinator\":null,\"expires_at\":1791803600,\"job_id\":null,\"kind\":\"lanprobe\",\"members\":[{\"lan_addr\":\"192.168.1.10\",\"node_id\":\"node-dell\"},{\"lan_addr\":\"192.168.1.11\",\"node_id\":\"node-asus\"}],\"model_sha\":null,\"n_layer\":null,\"ngl\":null,\"nonce\":\"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\",\"plan_id\":\"sp-lanprobe-golden00000000\",\"ts\":null,\"type\":\"meshembed.split_plan\",\"v\":3}",
+ "envelope": {
+  "plan": {
+   "v": 3,
+   "type": "meshembed.split_plan",
+   "kind": "lanprobe",
+   "plan_id": "sp-lanprobe-golden00000000",
+   "job_id": null,
+   "model_sha": null,
+   "coordinator": null,
+   "members": [
+    {
+     "node_id": "node-dell",
+     "lan_addr": "192.168.1.10"
+    },
+    {
+     "node_id": "node-asus",
+     "lan_addr": "192.168.1.11"
+    }
+   ],
+   "expires_at": 1791803600,
+   "nonce": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+   "n_layer": null,
+   "ngl": null,
+   "ts": null
+  },
+  "sig": "cXKzXHW7SVTkfIhThfcEhy26XBdYkl35TepJweoUkicdRG2yU092KbwKZuZjbIr1q+6znTY/prqnpoAPleSeCA==",
+  "kid": "v1"
+ },
+ "public_key_b64": "zmA0nObSFQ8vz/oExMWkE0q+f6spUxZvEBUSPlaAwoc=",
+ "seed_hex": "f2ee39e45139f401a94cb96694ab3aa8df0100526cc5e76237c25f1021d7f307",
+ "verify_at": 1791800060
+}

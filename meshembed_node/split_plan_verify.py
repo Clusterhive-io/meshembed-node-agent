@@ -34,7 +34,7 @@ _TRUSTED_SPLIT_PLAN_KEYS: Dict[str, str] = {"v1": "bKtntmlv5wMX3zrbcMugBf/OZ6nqR
 PLAN_VERSION = 3          # v3 (proposal A, auditor GO 2026-10-21): n_layer/ngl/ts signed, ranges == assign(); v1/v2 refused
 WG_PORT = 51820
 PLAN_TYPE = "meshembed.split_plan"
-KINDS = ("primary", "twin", "probe", "serve")
+KINDS = ("primary", "twin", "probe", "serve", "lanprobe", "overlay")
 OVERLAY_NET = ipaddress.ip_network("10.44.0.0/16")
 MAX_LIFETIME_S = 24 * 3600
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
@@ -53,6 +53,43 @@ SERVE_MEMBER_KEYS = MEMBER_KEYS | {"memory_max_mb"}
 MEMORY_MAX_MB = (512, 4 * 1024 * 1024)          # a member's signed share: 512 MB .. 4 TB
 _RFC1918 = tuple(ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
 MAX_N_LAYER = 1024
+# WG-ALWAYS P1 (auditor GO 2026-12-09T07:41:48Z): kind "lanprobe" (see backend/app/split_signing.py): members are ONLY
+# {node_id, lan_addr}; every other body field is null. Applied by the daemon's probe thread, never by the root launcher.
+LAN_MEMBER_KEYS = frozenset({"node_id", "lan_addr"})
+LANPROBE_MEMBERS = (2, 16)
+
+
+def lan_addr_ok(addr: Any) -> bool:
+    """A canonical dotted IPv4 inside RFC1918 and outside the overlay: the only kind of address a lanprobe plan carries."""
+    if not isinstance(addr, str):
+        return False
+    try:
+        ip = ipaddress.IPv4Address(addr)
+    except ValueError:
+        return False
+    return str(ip) == addr and ip not in OVERLAY_NET and any(ip in n for n in _RFC1918)
+
+
+def _validate_lanprobe(body: Dict[str, Any]) -> None:
+    if any(body[k] is not None for k in ("job_id", "coordinator", "model_sha", "n_layer", "ngl", "ts")):
+        raise PlanRejected("plan_schema_lanprobe_fields")
+    if not (isinstance(body["expires_at"], int) and not isinstance(body["expires_at"], bool)):
+        raise PlanRejected("plan_schema_expires_at")
+    if not (isinstance(body["nonce"], str) and _HEX32.fullmatch(body["nonce"])):
+        raise PlanRejected("plan_schema_nonce")
+    members = body["members"]
+    if not isinstance(members, list) or not (LANPROBE_MEMBERS[0] <= len(members) <= LANPROBE_MEMBERS[1]):
+        raise PlanRejected("plan_schema_members")
+    seen_nodes, seen_addrs = set(), set()
+    for m in members:
+        if not isinstance(m, dict) or set(m) != LAN_MEMBER_KEYS:
+            raise PlanRejected("plan_schema_member_keys")
+        if not (isinstance(m["node_id"], str) and _ID.fullmatch(m["node_id"])) or m["node_id"] in seen_nodes:
+            raise PlanRejected("plan_schema_member_node")
+        if not lan_addr_ok(m["lan_addr"]) or m["lan_addr"] in seen_addrs:
+            raise PlanRejected("plan_schema_member_lan_addr")
+        seen_nodes.add(m["node_id"])
+        seen_addrs.add(m["lan_addr"])
 
 
 def endpoint_ok(ep: Any) -> bool:
@@ -95,7 +132,12 @@ def validate_body(body: Any) -> None:
         raise PlanRejected("plan_schema_header")
     if not (isinstance(body["plan_id"], str) and _ID.fullmatch(body["plan_id"])):
         raise PlanRejected("plan_schema_plan_id")
-    probe = body["kind"] == "probe"
+    if body["kind"] == "lanprobe":
+        return _validate_lanprobe(body)
+    # WG-ALWAYS P2 (auditor GO 2026-12-09T07:41:48Z): kind "overlay" = the STANDING tunnel of a one-owner pool. Its schema is the
+    # probe's (no job, no coordinator, no model, no layers, no placement; members carry overlay_ip + wg_pubkey + endpoint); what
+    # differs is how the root launcher treats it (no lease, persisted, re-verified on boot) and that it starts no unit.
+    probe = body["kind"] in ("probe", "overlay")
     for k in ("job_id", "coordinator"):
         v = body[k]
         absent = probe or (serve and k == "job_id")              # a serve plan never names a job

@@ -812,6 +812,153 @@ def _teardown_plan(state: Path, ovl, systemctl, cache_root: Optional[Path], etc:
     return purge_err
 
 
+OVERLAY_PLAN_FILE = "overlay-plan.json"            # WG-ALWAYS P2: the verified standing-overlay plan, root-owned 0600 in STATE_DIR
+OVERLAY_PLAN_MAX_BYTES = 128 * 1024
+
+
+def stored_overlay(state: Path, owner_uid: Optional[int] = None) -> Optional[Dict[str, Any]]:
+    """The persisted overlay-plan ENVELOPE, or None. Trusted only if it is a regular file, one link, owned by root (ROOT_UID),
+    mode 0600, small, never a symlink: anything else is not read. It is a CACHE of something the signer produced: every use
+    re-verifies it (restore_overlay), so a planted file can at worst be refused."""
+    path = state / OVERLAY_PLAN_FILE
+    try:
+        fd = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if (not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_uid != (ROOT_UID if owner_uid is None else owner_uid)
+                or st.st_mode & 0o077 or st.st_size > OVERLAY_PLAN_MAX_BYTES):
+            return None
+        d = json.loads(os.read(fd, OVERLAY_PLAN_MAX_BYTES + 1).decode("utf-8"))
+    except (OSError, ValueError, UnicodeDecodeError):
+        return None
+    finally:
+        os.close(fd)
+    return d if isinstance(d, dict) else None
+
+
+def store_overlay(state: Path, env: Dict[str, Any]) -> None:
+    state.mkdir(mode=0o755, exist_ok=True)
+    _write(state / OVERLAY_PLAN_FILE, json.dumps(env, sort_keys=True), 0o600)
+
+
+def drop_stored_overlay(state: Path, only_plan_id: Optional[str] = None) -> bool:
+    """Delete the persisted plan (all of it, or only when it is plan `only_plan_id`). True when a file was removed."""
+    path = state / OVERLAY_PLAN_FILE
+    if only_plan_id is not None:
+        env = stored_overlay(state)
+        if not (isinstance(env, dict) and (env.get("plan") or {}).get("plan_id") == only_plan_id):
+            return False
+    try:
+        path.unlink()
+        return True
+    except OSError:
+        return False
+
+
+class _ExactNonce:
+    """WG-7 (auditor 2026-12-09T07:41:48Z): a boot or self-repair re-apply may skip the 'seen' check ONLY for the exact stored
+    plan's nonce (it was consumed when the plan was first applied); every other nonce is checked against the real store."""
+
+    def __init__(self, base, nonce: str):
+        self.base, self.nonce = base, nonce
+
+    def seen(self, nonce: str, now: float) -> bool:
+        return False if nonce == self.nonce else self.base.seen(nonce, now)
+
+    def remember(self, nonce: str, expires_at: int, now: float) -> None:
+        if nonce != self.nonce:
+            self.base.remember(nonce, expires_at, now)
+
+
+def _overlay_peers(body: Dict[str, Any], me: str) -> frozenset:
+    return frozenset((m["node_id"], m["overlay_ip"], m["wg_pubkey"], m["endpoint"]) for m in body["members"])
+
+
+def build_overlay(body: Dict[str, Any], me: str, pub: str, ovl, state: Path) -> str:
+    """Bring meshdi0 up for a VERIFIED overlay plan. The firewall has NO accept for the RPC port (WG-8: the ggml RPC server has no
+    authentication, so nothing may listen on, or be reachable through, meshdi0 outside a live split plan); no unit is started."""
+    from . import split_overlay_node as _real_ovl
+    try:
+        cfg = ovl.configure(body, me, pub)
+    except _real_ovl.Refused as e:
+        raise Refused(str(e))
+    ovl.firewall(cfg["peers"], listener=cfg["listener"], udp_sources=(), rpc=False)
+    _result(state, "applied.json", {"plan_id": body["plan_id"], "expires_at": int(body["expires_at"]), "kind": "overlay"})
+    return "overlay_up"
+
+
+def apply_overlay(env: Dict[str, Any], body: Dict[str, Any], me: str, pub: str, ovl, state: Path, now: float) -> str:
+    """A verified plan of kind overlay arrived by request. It is persisted (the fallback a boot or the end of a split plan
+    restores from). If a split plan (any other kind) is applied and unexpired it is NOT displaced: persisted only. If the same
+    peers/keys are already up, only the plan id and expiry are renewed (no rebuild: no blip of the tunnel every re-issue)."""
+    applied = _applied(state)
+    live_other = bool(applied.get("plan_id")) and applied.get("kind") != "overlay" and int(applied.get("expires_at") or 0) > now
+    prev_env = stored_overlay(state)                      # read BEFORE the new plan replaces it
+    store_overlay(state, env)
+    if live_other:
+        code = "overlay_deferred"
+    else:
+        same = False
+        if applied.get("kind") == "overlay" and callable(getattr(ovl, "present", None)) and ovl.present():
+            try:
+                same = _overlay_peers(prev_env["plan"], me) == _overlay_peers(body, me)
+            except (KeyError, TypeError):
+                same = False
+        if same:
+            _result(state, "applied.json", {"plan_id": body["plan_id"], "expires_at": int(body["expires_at"]), "kind": "overlay"})
+            code = "overlay_refreshed"
+        else:
+            code = build_overlay(body, me, pub, ovl, state)
+    _result(state, "last-result.json", {"plan_id": body["plan_id"], "role": "overlay", "result": "ok", "code": code,
+                                        "at": int(now), "expires_at": int(body["expires_at"])})
+    return code
+
+
+def restore_overlay(state: Path, now: float, ovl, me: str, pub: Optional[str], *, trusted=None) -> str:
+    """Self-repair / boot (WG-7): when NO plan is applied and a stored overlay plan exists, RE-VERIFY it (signature, expiry, names
+    this node, kind overlay; the nonce check skips 'seen' only for that exact plan) and rebuild meshdi0 from it. It never extends the
+    TTL; an expired or unverifiable plan is DELETED, not applied."""
+    if _applied(state).get("plan_id"):
+        return ""
+    env = stored_overlay(state)
+    if env is None:
+        return ""
+    try:
+        nonce = ((env.get("plan") or {}).get("nonce"))
+        body = V.verify_plan(env, me, now=now, nonces=_ExactNonce(V.NonceStore(state / "nonces.json"), nonce), trusted=trusted)
+        if body["kind"] != "overlay":
+            raise V.PlanRejected("plan_not_overlay")
+        if not pub:
+            raise Refused("no_wg_key")
+        code = build_overlay(body, me, pub, ovl, state)
+    except (V.PlanRejected, Refused):
+        drop_stored_overlay(state)
+        return "overlay_stored_dropped"
+    _result(state, "last-result.json", {"plan_id": body["plan_id"], "role": "overlay", "result": "ok", "code": "overlay_restored",
+                                        "at": int(now), "expires_at": int(body["expires_at"])})
+    return "overlay_restored"
+
+
+def overlay_report(state: Path, ovl) -> Optional[Dict[str, Any]]:
+    """WG-ALWAYS P3 (WG-5): the standing overlay's state for ready.json -- counts and a state word only (no key, endpoint or address):
+    "up" (the standing plan is applied and meshdi0 exists), "down" (a standing plan is applied or stored but meshdi0 is not there),
+    "split" (a split plan holds meshdi0 and the standing plan waits behind it). None when this node has no standing plan."""
+    applied = _applied(state)
+    stat_fn = getattr(ovl, "status", None)
+    st = stat_fn() if callable(stat_fn) else {"present": False, "peers": 0, "seen": 0}
+    if applied.get("kind") == "overlay":
+        word, exp = ("up" if st.get("present") else "down"), int(applied.get("expires_at") or 0)
+    elif stored_overlay(state) is not None:
+        env = stored_overlay(state) or {}
+        exp = int(((env.get("plan") or {}).get("expires_at")) or 0)
+        word = "split" if applied.get("plan_id") else "down"
+    else:
+        return None
+    return {"state": word, "peers": int(st.get("peers", 0)), "peers_seen": int(st.get("seen", 0)), "expires_at": exp}
+
+
 def housekeeping(state: Path, revoke: Optional[Path], owner_uid: int, now: float, ovl, systemctl=None,
                  cache_root: Optional[Path] = None, etc: Path = ETC, units: Path = UNITS,
                  keep: Optional[Path] = None) -> str:
@@ -819,6 +966,7 @@ def housekeeping(state: Path, revoke: Optional[Path], owner_uid: int, now: float
     of EXACTLY that plan (the revocation can only tear down, never bring anything up)."""
     applied = _applied(state)
     pid = applied.get("plan_id")
+    is_overlay = applied.get("kind") == "overlay"            # WG-ALWAYS P2: a standing overlay has no lease and starts no unit
     code = ""
     if pid and int(applied.get("expires_at") or 0) <= now:
         code, err = "expired_torn_down", _teardown_plan(state, ovl, systemctl, cache_root, etc, units, stop=False)
@@ -833,9 +981,17 @@ def housekeeping(state: Path, revoke: Optional[Path], owner_uid: int, now: float
                 # does not block a request that verifies on its own: run_once goes on after housekeeping returns.
                 _result(state, "revoke-result.json", {"result": "refused", "code": str(e), "at": int(now)})
                 return f"revoke_refused:{e}"
+        if isinstance(rv, dict) and isinstance(rv.get("plan_id"), str):
+            drop_stored_overlay(state, only_plan_id=rv["plan_id"])        # WG-ALWAYS P2: a revoked plan is also forgotten (a removed member)
         if pid and isinstance(rv, dict) and rv.get("plan_id") == pid:
             code, err = "revoked_torn_down", _teardown_plan(state, ovl, systemctl, cache_root, etc, units, stop=True)
-        elif pid and keep is not None and not lease_fresh(keep, owner_uid, pid, now):
+        elif pid and is_overlay and callable(getattr(ovl, "present", None)) and not ovl.present():
+            # a standing overlay whose interface is gone (reboot, meshdi0 removed): clear the record ONLY (no unit to stop, no stage
+            # cache to purge); restore_overlay rebuilds it from the stored plan in this same pass
+            ovl.teardown()
+            _result(state, "applied.json", {})
+            code, err = "overlay_missing_cleared", None
+        elif pid and not is_overlay and keep is not None and not lease_fresh(keep, owner_uid, pid, now):
             # SO-2: the daemon no longer renews this plan (it was lost, the daemon is gated, crashed or cut off): stop it
             # now, not at its expiry. The lease can only shorten a plan, never extend it (the expiry branch always wins).
             code, err = "lease_expired_torn_down", _teardown_plan(state, ovl, systemctl, cache_root, etc, units, stop=True)
@@ -873,9 +1029,20 @@ def run_once(request: Path, owner: str, *, state: Path = STATE_DIR, now: Optiona
     if own_set:
         ready_doc["runtime_set"] = own_set                 # SS-4: a CLAIM for planning; derive enforces it
     _result(state, "ready.json", ready_doc)
+
+    def _note_overlay() -> None:
+        ov_state = overlay_report(state, ovl)
+        if ov_state is not None:
+            ready_doc["overlay"] = ov_state
+            _result(state, "ready.json", ready_doc)
+
     try:
         owner_uid = pwd.getpwnam(owner).pw_uid
         hk = housekeeping(state, revoke, owner_uid, now, ovl, systemctl, cache_root=cache_root, keep=keep)
+        if ok and pub and stored_overlay(state) is not None and not _applied(state).get("plan_id"):
+            rs = restore_overlay(state, now, ovl, node_id(node_id_file), pub, trusted=trusted)       # WG-ALWAYS P2 (WG-7)
+            hk = rs if rs == "overlay_restored" else (hk or rs)          # a rebuild is what the pass reports; a drop never hides a teardown code
+        _note_overlay()                                                  # WG-ALWAYS P3: ready.json carries the standing overlay's state
         ps = serve_probe_step(state, now, systemctl=systemctl) if probe_step is None else probe_step(state, now)
         env = read_request_unlink(request, owner_uid)
         if env is None:
@@ -888,6 +1055,10 @@ def run_once(request: Path, owner: str, *, state: Path = STATE_DIR, now: Optiona
             body = V.verify_plan(env, me, now=now, nonces=nonces, trusted=trusted)
         except V.PlanRejected as e:
             raise Refused(str(e))
+        if body["kind"] == "overlay":                   # WG-ALWAYS P2: the standing tunnel: persisted, no lease, no unit
+            code = apply_overlay(env, body, me, pub, ovl, state, now)
+            _note_overlay()
+            return code
         try:
             cfg = ovl.configure(body, me, pub)          # own-key check, then meshdi0 from the plan
         except _real_ovl.Refused as e:
@@ -903,6 +1074,7 @@ def run_once(request: Path, owner: str, *, state: Path = STATE_DIR, now: Optiona
             local_ips = {cfg["own_ip"]} | local_overlay_ips()
         params = derive(body, me, local_ips, models_dir, own_set=own_set)
         result = applier(params, now) if applier else apply(params, now, state=state, cache_root=cache_root)
+        _note_overlay()                                                  # a split plan now holds meshdi0: "split" if a standing plan waits
         _result(state, "last-result.json", {"plan_id": params["plan_id"], "role": params["role"],
                                             "result": "ok", "code": result, "at": int(now),
                                             "expires_at": params["expires_at"]})

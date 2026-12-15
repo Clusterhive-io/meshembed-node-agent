@@ -140,8 +140,10 @@ def configure(body: Dict[str, Any], me: str, own_pubkey: str, *, wg_dir: Path = 
 
 
 def firewall(peers: Iterable[str], *, listener: bool, udp_sources: Iterable[str] = (),
-             runner: Runner = run, netns: Optional[str] = None) -> str:
-    """The nft table for this plan (replaces any previous one). Returns the ruleset text applied."""
+             runner: Runner = run, netns: Optional[str] = None, rpc: bool = True) -> str:
+    """The nft table for this plan (replaces any previous one). Returns the ruleset text applied.
+    rpc=False (WG-ALWAYS P2, WG-8: the STANDING overlay): no accept for the ggml RPC port at all, so even if something listened on
+    it, no peer could reach it through meshdi0; a split plan rebuilds the table with rpc=True."""
     pre = ["ip", "netns", "exec", netns] if netns else []
     peer_set = ", ".join(str(ipaddress.ip_address(p)) for p in peers) or "127.0.0.255"
     src = [str(ipaddress.ip_address(s)) for s in udp_sources]
@@ -157,7 +159,7 @@ def firewall(peers: Iterable[str], *, listener: bool, udp_sources: Iterable[str]
     rules = (f"table inet {NFT_TABLE} {{\n"
              f"  chain input {{\n"
              f"    type filter hook input priority -10; policy accept;\n"
-             f"    iifname \"{IFACE}\" tcp dport {RPC_PORT} ip saddr {{ {peer_set} }} accept\n"
+             + (f"    iifname \"{IFACE}\" tcp dport {RPC_PORT} ip saddr {{ {peer_set} }} accept\n" if rpc else "") +
              f"    tcp dport {RPC_PORT} drop\n"
              f"{udp}"
              f"    udp dport {WG_PORT} drop\n"
@@ -174,6 +176,33 @@ def firewall(peers: Iterable[str], *, listener: bool, udp_sources: Iterable[str]
 def present(*, sysfs: Path = Path("/sys/class/net")) -> bool:
     """Is the launcher's overlay interface up on this host (STAGE-WEDGE F-W3)? An applied plan without it cannot serve."""
     return (sysfs / IFACE).exists()
+
+
+def status(*, runner: Runner = run, sysfs: Path = Path("/sys/class/net"), now: Optional[float] = None,
+           seen_s: int = 600) -> Dict[str, Any]:
+    """WG-ALWAYS P3 (WG-5): COUNTS only about meshdi0 -- {"present", "peers", "seen"}: how many peers it holds and how many completed a
+    handshake within `seen_s`. Never a key, an endpoint or an address. A failing `wg show` reads as no peers."""
+    import time as _t
+    if not present(sysfs=sysfs):
+        return {"present": False, "peers": 0, "seen": 0}
+    t = _t.time() if now is None else now
+    peers = seen = 0
+    try:
+        out = runner(["wg", "show", IFACE, "latest-handshakes"], None).decode("utf-8", "replace")
+    except (RuntimeError, OSError):
+        return {"present": True, "peers": 0, "seen": 0}
+    for line in out.splitlines():
+        parts = line.split("\t")
+        if len(parts) != 2:
+            continue
+        peers += 1
+        try:
+            at = int(parts[1])
+        except ValueError:
+            continue
+        if at > 0 and 0 <= t - at <= seen_s:
+            seen += 1
+    return {"present": True, "peers": peers, "seen": seen}
 
 
 def teardown(*, runner: Runner = run, netns: Optional[str] = None) -> None:

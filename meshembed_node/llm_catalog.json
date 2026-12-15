@@ -1,5 +1,5 @@
 {
-  "catalog_version": "2026-11-30a",
+  "catalog_version": "2026-12-02a",
   "_comment": [
     "GGUF artifacts a node may serve. Data, not code: adding a model to the",
     "fleet is a catalog change plus a signed daemon release, so the set of",
@@ -123,6 +123,17 @@
       "context": 8192,
       "note": "Apache-2.0 by the publisher's own pages (gemma.ai/resources/terms/ points Gemma 4 to gemma.ai/resources/apache-2/, the unmodified Apache 2.0 text; auditor read 2026-11-29T14:20:34Z); no LICENSE file in either repo at the pins (G4-2); the Apache-2.0 text is mirrored beside the file. GGUF google/gemma-4-E2B-it-qat-q4_0-gguf @ 675cff42 (the publisher's own Q4_0; text file only, no mmproj). SERVE ONLY. MEASURED 2026-11-29 (CAT-2 batch A sitting 2, Dell .151, same conditions): peak 3831 MiB; cold read 17.9 tok/s, decode 7.3-8.5 tok/s. Does not think by default: no template switch needed. Task quality NOT measured.",
       "url": "https://huggingface.co/google/gemma-4-E2B-it-qat-q4_0-gguf/resolve/675cff42a74c774d6cb76f76d8eacb49b48c9b93/gemma-4-E2B_q4_0-it.gguf",
+      "serve_only": true
+    },
+    {
+      "model_id": "meshembed/granite-4.1-8b-q4_0",
+      "file": "granite-4.1-8b-Q4_0.gguf",
+      "sha256": "5adf9b6b78921093bd4a805e1060f85d7f744c3eafc14d1ca449364d1e721a1a",
+      "size_mb": 4822,
+      "min_ram_gb": 7.25,
+      "context": 8192,
+      "note": "Apache-2.0, CARD ONLY (ibm-granite/granite-4.1-8b @ 1504002f: card and README read license apache-2.0; no LICENSE file in either repo at the pins; the GGUF repo ibm-granite/granite-4.1-8b-GGUF @ 865b82c2, Q4_0; the Apache-2.0 text is mirrored beside the file). SERVE ONLY. MEASURED 2026-12-02 (CAT-2 B-2, 187, llama-server 460677e0, -c 8192, 2 slots (4096 each), -t 2): peak 6268 MiB. Does not think by default (B-2 5b/5c): no template switch. Tool calls NOT enabled. Task quality NOT measured.",
+      "url": "https://huggingface.co/ibm-granite/granite-4.1-8b-GGUF/resolve/865b82c2e7970d82e3731278c88c57ae7138359c/granite-4.1-8b-Q4_0.gguf",
       "serve_only": true
     }
   ]

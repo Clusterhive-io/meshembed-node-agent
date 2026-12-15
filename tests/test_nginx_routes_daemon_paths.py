@@ -158,7 +158,9 @@ def test_every_node_path_overwrites_cf_connecting_ip():
 def test_the_stream_frames_path_is_routed_before_any_node_names_it():
     """NGX-FRAMES (2026-11-05): EP1-n (unreleased) posts its pieces to /nodes/serve/frames, so the scan above cannot
     see it yet. The backend route exists (EP1-b) and nginx must route it, rate-limited per key AND per IP in the SAME
-    zones as the other node paths (auditor 2026-11-05T18:33:49Z, option (a): node_ip is never raised for it)."""
+    zones as the other node paths (auditor 2026-11-05T18:33:49Z, option (a)). PER-ADDR-1 (2026-12-14) raised node_ip
+    to 4800/min: per IP 80/s since then, shared with polling; frames stay bounded per key by node_key (20/s); a
+    frames-only increase still needs its own zone."""
     p = "/nodes/serve/frames"
     assert any(r.fullmatch(p) for r in _backend_routes()), "no backend route /nodes/serve/frames"
     mod, arg, body = _select(p)
@@ -166,7 +168,9 @@ def test_the_stream_frames_path_is_routed_before_any_node_names_it():
     assert "limit_req zone=node_key burst=400 nodelay;" in body and "limit_req zone=node_ip  burst=800 nodelay;" in body
     assert "proxy_set_header   CF-Connecting-IP  $remote_addr;" in body
     conf = NGINX.read_text()
-    assert "zone=node_key:10m     rate=1200r/m;" in conf and "zone=node_ip:10m      rate=2400r/m;" in conf
+    # PER-ADDR-1 (2026-12-14): node_ip is 4800/min (200 idle machines x 12/min x 2 headroom);
+    # the frames route shares this zone, so its address ceiling moves with it.
+    assert "zone=node_key:10m     rate=1200r/m;" in conf and "zone=node_ip:10m      rate=4800r/m;" in conf
     assert _select("/nodes/serve/framesx")[1] == "/"               # anchored
 
 

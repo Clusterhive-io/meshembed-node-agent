@@ -15,6 +15,7 @@ import json
 import time
 import logging
 import os
+import socket
 import stat as stat_mod
 import threading
 from pathlib import Path
@@ -29,6 +30,23 @@ _HANDLED: Dict[str, str] = {}
 
 def enabled() -> bool:
     return os.environ.get("MESHEMBED_ENABLE_SPLIT", "0") == "1"
+
+
+OVERLAY_STATES = ("up", "down", "split")
+
+
+def overlay_state(v: Any) -> Optional[Dict[str, Any]]:
+    """The launcher's overlay block, re-validated by the daemon before it is reported: a closed set of keys, a state word from a
+    closed list, small non-negative integers. Anything else is dropped (the report never carries a key, endpoint or address)."""
+    if not isinstance(v, dict) or v.get("state") not in OVERLAY_STATES:
+        return None
+    out: Dict[str, Any] = {"state": v["state"]}
+    for k, hi in (("peers", 64), ("peers_seen", 64), ("expires_at", 4_000_000_000)):
+        x = v.get(k)
+        if not (isinstance(x, int) and not isinstance(x, bool) and 0 <= x <= hi):
+            return None
+        out[k] = x
+    return out
 
 
 def ready(state_dir: Path = STATE_DIR, now: Optional[float] = None) -> Dict[str, Any]:
@@ -50,6 +68,9 @@ def ready(state_dir: Path = STATE_DIR, now: Optional[float] = None) -> Dict[str,
     rs = d.get("runtime_set")
     if isinstance(rs, str) and _HEX64.fullmatch(rs):
         out["runtime_set"] = rs
+    ov = overlay_state(d.get("overlay"))
+    if ov:
+        out["overlay"] = ov                              # WG-ALWAYS P3 (WG-5): a state word and counts, nothing else
     rec = current_reclaimed(now=now)
     if rec:
         out["reclaimed"] = rec                           # head 5: the backend marks that plan lost (owner_reclaim)
@@ -108,6 +129,15 @@ def reachability() -> Dict[str, Any]:
     lan = _primary_lan()
     if lan:
         out["lan_addr"] = lan
+        # WG-ALWAYS P1: this daemon's verifier knows the lanprobe kind AND the host can ping without a privilege (the unprivileged
+        # ICMP socket): only then may the backend hand it a same-LAN probe plan. ICMP only, no TCP fallback, so no socket = no flag.
+        try:
+            from .probe import icmp_available
+            if icmp_available():
+                out["lan_probe"] = True
+        except Exception:
+            pass
+    out["overlay_persist"] = True          # WG-ALWAYS P2: this build's verifier and launcher know the standing-overlay kind
     return out
 
 
@@ -116,7 +146,7 @@ def revoke_path() -> Path:
 
 
 def relay_revocations(ids: Optional[List[str]], *, path: Optional[Path] = None, state_dir: Optional[Path] = None,
-                      now: Optional[float] = None) -> Optional[str]:
+                      now: Optional[float] = None, ids_path: Optional[Path] = None) -> Optional[str]:
     """A plan this daemon handed to the launcher was lost/revoked by the backend: relay its id.
     The launcher tears down ONLY if it equals the plan it applied (it can never bring anything up).
     Relayed ONCE per plan (bed 2026-11-03, auditor 12:13:29Z + 12:14:56Z: the backend keeps listing a lost plan until it
@@ -127,7 +157,8 @@ def relay_revocations(ids: Optional[List[str]], *, path: Optional[Path] = None, 
     # SO-1 (SPLIT-ORPHAN, auditor 12:38:44Z): also the plan the ROOT launcher says it applied (applied.json), so a daemon
     # restart (an empty _HANDLED) never forgets a revocation of the plan the launcher still runs
     applied = _launcher_applied(state_dir or STATE_DIR, time.time() if now is None else now)
-    mine = lambda i: (i in _HANDLED or (applied is not None and i == applied["plan_id"])) and _HANDLED.get(i) != "revoked"
+    ovl_ids = _overlay_ids_load(path=ids_path, now=time.time() if now is None else now)
+    mine = lambda i: (i in _HANDLED or i in ovl_ids or (applied is not None and i == applied["plan_id"])) and _HANDLED.get(i) != "revoked"
     hit = next((i for i in ids if isinstance(i, str) and mine(i)), None)
     if hit is None:
         return None
@@ -323,6 +354,24 @@ def stage_running(plan_id: str, *, state_dir: Optional[Path] = None) -> bool:
             and last.get("code") == "stage_started")
 
 
+def probe_overlay_alive(plan_id: str, *, state_dir: Optional[Path] = None) -> bool:
+    """T89-3 (P-1): is the overlay of THIS probe plan still up? True only when ALL hold: meshdi0 exists (an unprivileged lookup; the daemon
+    shares the host's network namespace), the launcher's applied.json still names the plan (the launcher clears it in _teardown_plan), and
+    last-result.json still reads {plan_id, probe_overlay_up} (a later request replaces it). last-result.json alone is NOT enough: the
+    launcher does not rewrite it on teardown. Read-only on the root records; a missing, torn or foreign record is False."""
+    if not isinstance(plan_id, str) or not plan_id:
+        return False
+    try:
+        socket.if_nametoindex("meshdi0")
+    except (OSError, ValueError):
+        return False
+    sd = state_dir or STATE_DIR
+    if _root_record(sd, "applied.json").get("plan_id") != plan_id:
+        return False
+    last = _root_record(sd, "last-result.json")
+    return last.get("plan_id") == plan_id and last.get("code") == "probe_overlay_up"
+
+
 def reclaimed_path() -> Path:
     return Path.home() / ".meshembed" / "split-reclaimed.json"
 
@@ -401,6 +450,10 @@ def reclaim_for_owner(reason: Optional[str], *, path: Optional[Path] = None, req
         expires = _EXPIRES.get(pid)
     else:
         applied = _launcher_applied(state_dir or STATE_DIR, now)
+        if applied and applied.get("kind") == "overlay":
+            applied = None                                   # WG-ALWAYS P2: the standing tunnel costs the owner nothing; it is never reclaimed
+        if isinstance(pending, dict) and pending.get("kind") == "overlay":
+            pending = None
         pend_id = pending.get("plan_id") if isinstance(pending, dict) else None
         if applied and applied["plan_id"] not in _HANDLED:     # a revoked/reclaimed one is already going
             pid, expires = applied["plan_id"], applied["expires_at"]
@@ -427,6 +480,81 @@ def reclaim_for_owner(reason: Optional[str], *, path: Optional[Path] = None, req
     _RECLAIMED.update(plan_id=pid, reason=str(reason)[:40], at=int(now), expires_at=exp)
     _save_reclaimed(dict(_RECLAIMED), record)
     log.warning("split: plan %s released for the owner (%s); relayed to the root launcher", pid, reason)
+    return pid
+
+
+# WG-ALWAYS P2: the standing overlay is handed over by its OWN path (never `handoff`): no lease (split-keep), not in _HANDLED, so the
+# owner-reclaim above never releases it. The ids this daemon has handed are persisted (daemon user, 0600) so a revocation of a plan
+# that a split plan displaced (or after a daemon restart) is still relayed to the launcher, which forgets its stored copy.
+_OVERLAY_HANDED: Dict[str, int] = {}
+OVERLAY_IDS_MAX = 8
+
+
+def overlay_ids_path() -> Path:
+    return Path.home() / ".meshembed" / "split-overlay-ids"
+
+
+def _overlay_ids_load(*, path: Optional[Path] = None, now: Optional[float] = None) -> Dict[str, int]:
+    t = time.time() if now is None else now
+    p = path or overlay_ids_path()
+    try:
+        d = json.loads(p.read_text(encoding="utf-8")) if p.exists() and not p.is_symlink() else {}
+    except (OSError, ValueError):
+        d = {}
+    out = {k: v for k, v in (d.items() if isinstance(d, dict) else []) if isinstance(k, str) and isinstance(v, int)
+           and not isinstance(v, bool) and v > t - 6 * 3600}
+    out.update({k: v for k, v in _OVERLAY_HANDED.items() if v > t - 6 * 3600})
+    return out
+
+
+def _overlay_ids_save(ids: Dict[str, int], *, path: Optional[Path] = None) -> None:
+    p = path or overlay_ids_path()
+    ids = dict(sorted(ids.items(), key=lambda kv: kv[1])[-OVERLAY_IDS_MAX:])
+    try:
+        p.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        tmp = p.with_name(p.name + ".tmp")
+        fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(ids, f)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, p)
+    except OSError:
+        pass
+
+
+def hand_overlay(env: Any, my_node_id: str, *, path: Optional[Path] = None, state_dir: Optional[Path] = None,
+                 trusted=None, now: Optional[float] = None, ids_path: Optional[Path] = None) -> Optional[str]:
+    """Queue ONE verified standing-overlay plan for the root launcher (never twice for the same plan id, never over a request
+    still pending, never when the launcher already runs it). Verified here without consuming a nonce (the launcher keeps the
+    store); anything but kind overlay is refused. Returns the plan id queued, or None."""
+    if not isinstance(env, dict) or not enabled():
+        return None
+    t = time.time() if now is None else now
+    pid = (env.get("plan") or {}).get("plan_id")
+    if not isinstance(pid, str) or pid in _OVERLAY_HANDED:
+        return None
+    try:
+        body = V.verify_plan(env, my_node_id, now=t, nonces=_NoNonces(), trusted=trusted)
+    except V.PlanRejected as e:
+        _OVERLAY_HANDED[pid] = int(t) + 24 * 3600
+        log.warning("split: overlay plan %s refused by the daemon (%s)", pid, e)
+        return None
+    if body["kind"] != "overlay":
+        _OVERLAY_HANDED[pid] = int(body["expires_at"])
+        return None
+    applied = _launcher_applied(state_dir or STATE_DIR, t)
+    ids = _overlay_ids_load(path=ids_path, now=t)
+    if applied and applied["plan_id"] == pid:
+        _OVERLAY_HANDED[pid] = int(body["expires_at"])           # already running (a daemon restart): known, not re-handed
+        ids[pid] = int(body["expires_at"])
+        _overlay_ids_save(ids, path=ids_path)
+        return None
+    if not _write_request(path or request_path(), env):
+        return None                                               # a request is pending: retried next cycle (not marked handled)
+    _OVERLAY_HANDED[pid] = int(body["expires_at"])
+    ids[pid] = int(body["expires_at"])
+    _overlay_ids_save(ids, path=ids_path)
+    log.warning("split: overlay plan %s handed to the root launcher", pid)
     return pid
 
 

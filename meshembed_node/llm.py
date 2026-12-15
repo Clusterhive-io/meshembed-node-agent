@@ -1018,6 +1018,14 @@ def _download(spec: ModelSpec, timeout: int) -> Optional[Path]:
     except Exception:
         pass
 
+    # SERVE-DISK-1 G1: a fetch may not take the disk under the headroom floor. Until now only warm_models asked, so a serve
+    # plan's ensure_model call could fill the disk. Same figure (the catalogue size_mb), same floor, same fail-closed
+    # "cannot read free space = no refusal" as the warm pass.
+    free = _free_disk_gb(CACHE_DIR)
+    if free is not None and free - (spec.size_mb / 1024.0) < DISK_HEADROOM_GB:
+        log.warning("llm: %s not fetched -- it would leave under %.1f GB free", spec.model_id, DISK_HEADROOM_GB)
+        _record_fetch_error(spec, "disk_floor")
+        return None
     import requests
     manifest, required = _blocks_for(spec)
     if required and manifest is None:

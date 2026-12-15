@@ -77,7 +77,8 @@ def test_the_v0378_catalogue_is_unchanged_and_the_shape_stays_strict(tmp_path):
     # the set is pinned by name so a fifth cannot appear unreviewed.
     assert set(full) - set(shipped) == {
         "meshembed/qwen3-30b-a3b-q4", "meshembed/qwen3.5-0.8b-q4_0", "meshembed/qwen3.5-2b-q4_0",
-        "meshembed/smollm3-3b-q4_0", "meshembed/gemma-4-e2b-it-q4_0"}
+        "meshembed/smollm3-3b-q4_0", "meshembed/gemma-4-e2b-it-q4_0",
+        "meshembed/granite-4.1-8b-q4_0"}                                  # CAT-2 batch B-2 (catalog 2026-12-02a)
     q = full["meshembed/qwen3-30b-a3b-q4"]
     assert q.serve_only and q.sha256 == "0d003f6662faee786ed5da3e31b29c978de5ae5d275c8794c606a7f3c01aa8f5"
     assert "/resolve/e4d4bafdfb96a411a163846265362aceb0b9c63a/" in q.url and q.file == "Qwen3-30B-A3B-Q4_K_M.gguf"

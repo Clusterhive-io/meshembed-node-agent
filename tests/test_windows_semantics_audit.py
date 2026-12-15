@@ -41,6 +41,8 @@ NOT_ON_WINDOWS = {
     "pause.py": ("admin_owned() returns None for a win* platform before any stat", 'platform.startswith("win")'),
     "serve_duty.py": ("why_off() returns 'serve_linux_only' for a non-linux platform before the unit's lstat",
                       'not platform.startswith("linux")'),
+    "serve_win_mac_checks.py": ("read_request and trust_state_ok return unsupported_platform for os.name == 'nt' before any lstat, fstat or uid or mode check",
+                                'if os.name == "nt":'),
     "worker.py": ("a cross-platform module: its only os.access(.., W_OK) is behind os.name == 'posix' (_hardened_with_updater)",
                   'os.name == "posix" and not os.access('),
     "agent_daemon.py": ("start() returns 'agent_host_linux_only' for a non-linux platform before anything else",

@@ -126,8 +126,8 @@ class FakeOverlay:
         self.log.append("configured")
         return out
 
-    def firewall(self, peers, *, listener, udp_sources=()):
-        self.log.append(("firewall", tuple(peers), listener))
+    def firewall(self, peers, *, listener, udp_sources=(), rpc=True):
+        self.log.append(("firewall", tuple(peers), listener) if rpc else ("firewall", tuple(peers), listener, "no-rpc"))
         return ""
 
     def teardown(self):
@@ -320,11 +320,11 @@ def test_public_addr_is_true_only_when_the_observed_address_is_local(monkeypatch
     monkeypatch.setattr(H, "_local_ipv4s", lambda: {"77.42.13.30", "10.44.0.1"})
     monkeypatch.setattr(H, "_primary_lan", lambda: None)
     H.set_observed("77.42.13.30")
-    assert H.reachability() == {"public_addr": True}
+    assert H.reachability() == {"public_addr": True, "overlay_persist": True}
     H.set_observed("81.0.0.9")                                    # behind NAT: observed is not ours
-    assert H.reachability() == {"public_addr": False}
+    assert H.reachability() == {"public_addr": False, "overlay_persist": True}
     H.set_observed("junk")
-    assert H.reachability() == {"public_addr": False}
+    assert H.reachability() == {"public_addr": False, "overlay_persist": True}
 
 
 def test_only_a_handed_off_plan_is_relayed_as_revoked(tmp_path, monkeypatch):

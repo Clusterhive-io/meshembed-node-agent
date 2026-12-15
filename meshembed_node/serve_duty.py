@@ -24,6 +24,8 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
+import stat
 import sys
 import threading
 import time
@@ -47,6 +49,12 @@ IDLE_SLEEP_S = 5.0
 LEFTOVER_STOP_S = 30          # Q-1: with no active plan but a unit the launcher started, a STOP is re-written this often
 RENEW_WAIT_S = 90             # RENEW-1: a renewal the launcher has not taken by then falls back to a normal START
 RENEW_FIELDS = ("node_id", "model_sha", "draft_sha", "ctx", "slots")   # as serve_launch.RENEW_FIELDS
+# SERVE-DISK-1 P1: the staging copy is a transfer buffer; once the launcher has placed (or reused) the model it is dead weight
+STAGED_NAME = re.compile(r"^[0-9a-f]{64}\.gguf$")
+STAGE_IDLE_PRUNE_S = 3600     # P1: with no plan and no unit, a staged file untouched this long (and not wanted) is removed
+STAGE_REASON_DISK = "model_not_staged_disk"   # the closed staging reason when G1 refuses (class only, no numbers)
+STAGE_REFUSED: Dict[str, str] = {}            # sha -> "disk" when the last stage attempt was refused by G1
+STAGE_PRUNE_EVERY_S = 30      # the staging prune is looked at this often (called from tick(), the duty's own loop thread; never from on_get_job, the daemon's poll path)
 
 
 class _NoNonces:
@@ -59,10 +67,60 @@ class _NoNonces:
         return None
 
 
+WIN_MAC_GATE_ENV = "MESHEMBED_SERVE_WIN_MAC"    # WIN-MAC-SERVE PR 1: the per-OS gate, OFF by default (flag off = the old answer)
+_ADMIN_SID_WIN = "S-1-5-32-544"                  # BUILTIN\Administrators (also listed as deny-only in a filtered token)
+
+
+def _win_whoami_path() -> str:
+    """whoami.exe under the SYSTEM directory from GetSystemDirectoryW (never the daemon's environment or PATH).
+    On a non-Windows host there is no such call: the error is raised and the caller fails closed."""
+    import ctypes
+    buf = ctypes.create_unicode_buffer(260)
+    n = ctypes.windll.kernel32.GetSystemDirectoryW(buf, 260)  # type: ignore[attr-defined]
+    if not n or n >= 260:
+        raise OSError("GetSystemDirectoryW failed")
+    return os.path.join(buf.value, "whoami.exe")      # GetSystemDirectoryW already returns the System32 directory
+
+
+def daemon_is_admin(platform: str) -> bool:
+    """W6 (WIN-MAC-SERVE rev 3): True when the daemon's account is admin OR cannot be verified (fail closed).
+    Windows: the token's groups list the Administrators SID (a filtered admin token still lists it). macOS: uid 0, or the
+    'admin' group among this process's groups. Any error counts as admin."""
+    if platform.startswith("win"):
+        try:
+            import csv
+            import io
+            import subprocess
+            exe = _win_whoami_path()
+            done = subprocess.run([exe, "/groups", "/fo", "csv", "/nh"], capture_output=True, text=True,
+                                  encoding="utf-8", errors="replace", timeout=10, check=False)
+            if done.returncode != 0:
+                return True                                    # a failed run is unverified, never non-admin (P3)
+            rows = [r for r in csv.reader(io.StringIO(done.stdout)) if len(r) >= 4]
+        except Exception:
+            return True
+        if not any(len(r) >= 4 and r[2].startswith("S-1-") for r in rows):
+            return True                                        # blank or unparseable output is unverified (P3)
+        return any(_ADMIN_SID_WIN in r for r in rows)          # an exact CSV field, never a substring of the output
+    if platform == "darwin":
+        try:
+            import grp
+            return os.getuid() == 0 or grp.getgrnam("admin").gr_gid in os.getgroups()
+        except Exception:
+            return True
+    return True
+
+
 def why_off(env: Dict[str, str], platform: str = sys.platform, unit: Path = LAUNCH_PATH_UNIT) -> Optional[str]:
     """None when the duty may start, else the reason it stays off (reported as hw.serve.reason)."""
     if not platform.startswith("linux"):
-        return "serve_linux_only"
+        if env.get(WIN_MAC_GATE_ENV, "0") != "1":
+            return "serve_linux_only"
+        # PR 1 never starts a model on Windows or macOS: the launcher (W1, W4, W8) is not built yet, so the answer is
+        # always a named reason. The W6 check is the first guard the launcher will need.
+        if daemon_is_admin(platform):
+            return "daemon_admin_or_unverified"
+        return "serve_launcher_not_built"
     try:
         st = unit.lstat()
         if st.st_uid != 0 or not unit.is_file() or unit.is_symlink():
@@ -125,8 +183,10 @@ class ServeDuty:
                  spawn: Callable[[Callable[[], None]], None] = _spawn,
                  split_plan: Optional[Callable[[], Optional[Dict[str, Any]]]] = None,
                  split_running: Optional[Callable[[], Optional[str]]] = None,
-                 stage_running: Optional[Callable[[str], bool]] = None):
+                 stage_running: Optional[Callable[[str], bool]] = None, staging: Optional[Path] = None):
         self.node_id, self.post = node_id, post
+        self.staging_dir = staging        # P1 prunes ONLY a directory the caller names (a test never touches the real home)
+        self._plan_shas: Dict[str, Tuple[str, Optional[str]]] = {}   # plan_id -> (model_sha, draft_sha) of the last intake
         self.running_plan, self.spawn = running_plan, spawn
         # the daemon-side head (SPLIT-SERVE, auditor 2026-11-02 21:13:50Z): a serve split plan handed to the SPLIT
         # launcher (split_handoff verified it); what runs comes ONLY from that launcher's root-written records
@@ -149,6 +209,7 @@ class ServeDuty:
         self._staging_plan: Optional[str] = None            # the plan whose model is being staged
         self._leftover_at: Optional[float] = None           # Q-1: when a STOP for a leftover unit was last written
         self._renew_at: Optional[float] = None              # RENEW-1: when a RENEW request was written (None = none)
+        self._prune_at = 0.0                                # P1: when the staging prune last looked
 
     # --- staging off the poll path (F-2) ---------------------------------------------------------------------------
     def _stage_state(self, shas: List[str]) -> str:
@@ -175,6 +236,107 @@ class ServeDuty:
             self.spawn(work)
             return "busy"
         return "done"
+
+    # --- P1: the staging prune (SERVE-DISK-1; user side, no privilege) -------------------------------------------------
+    def _request_shas(self) -> Optional[set]:
+        """The shas named by the serve-request file now on disk (this daemon's own outstanding START or RENEW). A STOP or
+        an empty file names none. None = a request we cannot read: the prune stands down (fail closed)."""
+        try:
+            raw = self.request.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return set()
+        except OSError:
+            return None
+        if not raw.strip():
+            return set()
+        try:
+            d = json.loads(raw)
+            if isinstance(d, dict) and d.get("action") == "stop":
+                return set()
+            body = d["plan"]["plan"]
+            return {x for x in (body.get("model_sha"), body.get("draft_sha")) if isinstance(x, str)}
+        except Exception:
+            return None
+
+    def _unlink_staged(self, shas: List[str], min_age_s: float = 0.0) -> List[str]:
+        """Unlink staging/<sha>.gguf for each sha: the name must match ^[0-9a-f]{64}\\.gguf$, lstat a regular file
+        owned by us, unlinked by NAME inside an O_DIRECTORY|O_NOFOLLOW dir fd (a symlink or a foreign file is never
+        touched). No hashing: deleting our own buffer cannot install anything. Forgets the "done" mark so a later plan
+        stages it again from the cache."""
+        try:
+            dfd = os.open(str(self.staging_dir), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        except OSError:
+            return []
+        gone: List[str] = []
+        try:
+            now = self.clock()
+            for sha in shas:
+                name = f"{sha}.gguf"
+                if not STAGED_NAME.match(name):
+                    continue
+                try:
+                    st = os.stat(name, dir_fd=dfd, follow_symlinks=False)
+                except OSError:
+                    continue
+                if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or now - st.st_mtime < min_age_s:
+                    continue
+                try:
+                    os.unlink(name, dir_fd=dfd)
+                except OSError:
+                    continue
+                gone.append(sha)
+        finally:
+            os.close(dfd)
+        if gone:
+            with self._lock:
+                for sha in gone:
+                    if self._staging.get(sha) == "done":
+                        del self._staging[sha]
+            log.warning("serve_duty.staging_pruned n=%d", len(gone))
+        return gone
+
+    def _prune_staging(self) -> List[str]:
+        """P1. (A) the launcher's running.json names OUR active plan: its model/draft staging copies are dead weight.
+        (B) no active plan and no running unit: any staged file older than an hour. Never a sha named by D-4's set: this
+        daemon's outstanding request file, a copy being staged, or any OTHER verified plan of the last poll (a queued
+        renewal or second plan for the same sha). Never raises."""
+        try:
+            if self.staging_dir is None:
+                return []
+            now = self.clock()
+            if now - self._prune_at < STAGE_PRUNE_EVERY_S:
+                return []
+            self._prune_at = now
+            with self._lock:
+                act, plan_shas, renewing = self._active, dict(self._plan_shas), self._renew_at is not None
+                busy = {x for x, st in self._staging.items() if st == "busy"}
+            running = self.running_plan()
+            req = self._request_shas()
+            if req is None:
+                return []
+            active_id = act["plan"]["plan_id"] if act is not None else None
+            protect = set(req) | busy
+            for pid, shas in plan_shas.items():
+                if pid != active_id:
+                    protect |= {x for x in shas if x}
+            if act is not None:
+                if running != active_id or renewing:
+                    return []
+                cands = [x for x in (act["plan"]["model_sha"], act["plan"]["draft_sha"]) if x]
+                min_age = 0.0
+            elif running is None:
+                try:
+                    names = os.listdir(str(self.staging_dir))
+                except OSError:
+                    return []
+                cands = [n[:-5] for n in names if STAGED_NAME.match(n)]
+                min_age = float(STAGE_IDLE_PRUNE_S)
+            else:
+                return []
+            return self._unlink_staged([x for x in cands if x not in protect], min_age)
+        except Exception as exc:                            # noqa: BLE001
+            log.warning("serve_duty.staging_prune_error %s", type(exc).__name__)
+            return []
 
     # --- stopping (P3-4) -------------------------------------------------------------------------------------------
     def _stop(self, reason: str) -> None:
@@ -222,6 +384,7 @@ class ServeDuty:
             return
         with self._lock:
             ids = {b["plan_id"] for b, _ in verified}
+            self._plan_shas = {b["plan_id"]: (b["model_sha"], b["draft_sha"]) for b, _ in verified}
             if self._staging_plan not in ids:
                 self._staging_plan = None                   # its plan is gone: the staged file stays, the plan does not
             if self._active is not None:
@@ -272,7 +435,10 @@ class ServeDuty:
                     self._reason, self._staging_plan = "staging", body["plan_id"]
                     return
                 if st == "failed":
-                    self._reason, self._staging_plan = "model_not_staged", None
+                    shas = [body["model_sha"]] + ([body["draft_sha"]] if body["draft_sha"] else [])
+                    self._reason = STAGE_REASON_DISK if any(STAGE_REFUSED.get(x) == "disk" for x in shas) \
+                        else "model_not_staged"
+                    self._staging_plan = None
                     continue
                 self._staging_plan = None
                 _write_request(self.request, json.dumps({"action": "start", "plan": env}))
@@ -373,6 +539,7 @@ class ServeDuty:
 
     # --- the poll loop (one thread) --------------------------------------------------------------------------------
     def tick(self) -> str:
+        self._prune_staging()                                # P1 (the duty loop thread, throttled, never raises)
         with self._lock:
             act = self._active
             if act is not None and act["plan"]["expires_at"] - self.clock() < MIN_REMAINING_S:
@@ -449,10 +616,22 @@ def stage_from_catalogue(sha: str, *, staging: Path = STAGING) -> bool:
     spec = next((s for s in llm.load_catalog(include_serve_only=True).values() if s.sha256 == sha), None)
     if spec is None:
         return False
+    STAGE_REFUSED.pop(sha, None)
     src = llm.ensure_model(spec)
     if src is None:
         return False
     staging.mkdir(mode=0o700, parents=True, exist_ok=True)
+    # SERVE-DISK-1 G1: the copy may not leave the staging disk under the headroom floor (the same floor as the warm pass).
+    # Size = the cached file's own size. Free space unreadable = no refusal (as warm_models); the root G2 still guards P.
+    free = llm._free_disk_gb(staging)
+    try:
+        need_gb = src.stat().st_size / (1024.0 ** 3)
+    except OSError:
+        need_gb = spec.size_mb / 1024.0
+    if free is not None and free - need_gb < llm.DISK_HEADROOM_GB:
+        STAGE_REFUSED[sha] = "disk"
+        log.warning("serve_duty.stage_refused reason=disk")
+        return False
     tmp = staging / f".{sha}.part"
     try:
         tmp.unlink(missing_ok=True)
