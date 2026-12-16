@@ -206,6 +206,7 @@ class ServeDuty:
         self._serving: Dict[str, Any] = {"running": False}
         self._reason = "no_plan"
         self._staging: Dict[str, str] = {}                 # F-2: sha -> "busy" | "done" | "failed"
+        self._placed_done: set = set()                     # FIX B: shas whose "done" came from a verified PLACED copy (no staging file)
         self._staging_plan: Optional[str] = None            # the plan whose model is being staged
         self._leftover_at: Optional[float] = None           # Q-1: when a STOP for a leftover unit was last written
         self._renew_at: Optional[float] = None              # RENEW-1: when a RENEW request was written (None = none)
@@ -218,7 +219,18 @@ class ServeDuty:
         for sha in shas:
             st = self._staging.get(sha)
             if st == "done":
-                continue
+                # FIX B (auditor 21:38:43Z): a sha whose "done" came from a verified PLACED copy has no staging file, and only a
+                # staging-file prune used to clear "done". So for those shas only, re-check at every intake: a staging file or a
+                # placed copy that still verifies keeps "done"; otherwise drop "done" and stage. Every other sha is unchanged.
+                if sha not in self._placed_done:
+                    continue
+                from . import llm as _llm
+                base = self.staging_dir if self.staging_dir is not None else STAGING
+                if (base / f"{sha}.gguf").exists() or _llm.placed_record_ok(sha):
+                    continue
+                del self._staging[sha]
+                self._placed_done.discard(sha)
+                st = None
             if st == "busy":
                 return "busy"
             if st == "failed":
@@ -231,8 +243,18 @@ class ServeDuty:
                     ok = bool(self.stage(sha))
                 except Exception:
                     ok = False
+                placed = False
+                if ok:
+                    from . import llm as _llm
+                    base = self.staging_dir if self.staging_dir is not None else STAGING
+                    # FIX B: "done" with no staging file and a verified placed copy = a placed skip (tracked for the intake re-check)
+                    placed = not (base / f"{sha}.gguf").exists() and _llm.placed_record_ok(sha)
                 with self._lock:
                     self._staging[sha] = "done" if ok else "failed"
+                    if placed:
+                        self._placed_done.add(sha)
+                    else:
+                        self._placed_done.discard(sha)
             self.spawn(work)
             return "busy"
         return "done"
@@ -613,6 +635,11 @@ def stage_from_catalogue(sha: str, *, staging: Path = STAGING) -> bool:
             return True
     except OSError:
         pass
+    # 0.3.91 FIX B: the placed copy is one the daemon already hash-verified (persisted serve record, same size/mtime/inode):
+    # nothing to copy, no catalogue fetch, no write. The unit's ExecStartPre G2 still re-hashes it at start.
+    if llm.placed_record_ok(sha):
+        log.warning("serve_duty.stage_skipped_placed sha=%s", sha[:12])     # one line per skip (the journal's proof of a skip)
+        return True
     spec = next((s for s in llm.load_catalog(include_serve_only=True).values() if s.sha256 == sha), None)
     if spec is None:
         return False

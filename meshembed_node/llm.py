@@ -734,6 +734,26 @@ def _serve_state_path() -> Path:
     return Path.home() / ".meshembed" / "serve-file-verified.json"
 
 
+PLACED_OWNER_UID = 0          # the launcher places root-owned files; a test overrides it
+
+
+def placed_record_ok(sha: str, models_dir: Optional[Path] = None, state: Optional[Path] = None, owner_uid: Optional[int] = None) -> bool:
+    """0.3.91 FIX B: is the placed copy of `sha` one the daemon already hash-verified? True only when the placed file is a
+    regular, single-link, root-owned, non-symlink file (_serve_file_stat) AND the persisted serve record says ok for the SAME
+    size, mtime_ns and inode. A GATE for skipping the staging copy, NOT an integrity proof: the record is daemon-writable, and
+    the unit's ExecStartPre G2 re-hashes the placed model at every start. Any doubt = False = the copy as today (fail-safe)."""
+    try:
+        st = _serve_file_stat(Path(models_dir or SERVE_MODELS_DIR) / f"{sha}.gguf",
+                              PLACED_OWNER_UID if owner_uid is None else owner_uid)
+        if st is None:
+            return False
+        r = _serve_record(state or _serve_state_path()).get(sha)
+        return (isinstance(r, dict) and r.get("ok") is True and r.get("size") == st.st_size
+                and r.get("mtime_ns") == st.st_mtime_ns and r.get("ino") == st.st_ino)
+    except Exception:
+        return False
+
+
 def _serve_record(state: Path) -> Dict[str, Any]:
     try:
         rec = json.loads(state.read_text(encoding="utf-8"))
