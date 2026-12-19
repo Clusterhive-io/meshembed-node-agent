@@ -50,7 +50,7 @@ class Ov(FakeOverlay):
         self.up = True
         return out
 
-    def firewall(self, peers, *, listener, udp_sources=(), rpc=True):
+    def firewall(self, peers, *, listener, udp_sources, rpc=True):
         self.fw.append({"peers": tuple(peers), "listener": listener, "rpc": rpc})
         return super().firewall(peers, listener=listener, udp_sources=udp_sources, rpc=rpc)
 
@@ -91,10 +91,10 @@ def test_an_overlay_plan_builds_meshdi0_without_any_unit_and_is_persisted_root_o
 def test_wg8_the_standing_firewall_has_no_accept_for_the_rpc_port_but_a_split_plan_does():
     cap = []
     run = lambda argv, stdin: cap.append((list(argv), stdin)) or b""
-    standing = ON.firewall(["10.44.0.3"], listener=True, runner=run, rpc=False)
+    standing = ON.firewall(["10.44.0.3"], listener=True, udp_sources=None, runner=run, rpc=False)
     assert f"tcp dport {ON.RPC_PORT} drop" in standing
     assert "accept" not in "".join(l for l in standing.splitlines() if f"tcp dport {ON.RPC_PORT}" in l)
-    split = ON.firewall(["10.44.0.3"], listener=True, runner=run)
+    split = ON.firewall(["10.44.0.3"], listener=True, udp_sources=None, runner=run)
     assert f'iifname "{ON.IFACE}" tcp dport {ON.RPC_PORT} ip saddr {{ 10.44.0.3 }} accept' in split
 
 

@@ -1,0 +1,41 @@
+{
+ "coordinator": "coord",
+ "expires_at": 1800003600,
+ "job_id": null,
+ "kind": "serve",
+ "members": [
+  {
+   "endpoint": null,
+   "layers": [
+    0,
+    3
+   ],
+   "memory_max_mb": 8192,
+   "node_id": "coord",
+   "overlay_ip": "10.44.0.10",
+   "wg_pubkey": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+  },
+  {
+   "endpoint": null,
+   "layers": [
+    3,
+    5
+   ],
+   "memory_max_mb": 8192,
+   "node_id": "stage-a",
+   "overlay_ip": "10.44.0.11",
+   "wg_pubkey": "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB="
+  }
+ ],
+ "model_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+ "n_layer": 4,
+ "ngl": 2,
+ "nonce": "abababababababababababababababab",
+ "plan_id": "sp-golden-1",
+ "runtime_set": "abababababababababababababababababababababababababababababababab",
+ "ts": [
+  1
+ ],
+ "type": "meshembed.split_plan",
+ "v": 3
+}

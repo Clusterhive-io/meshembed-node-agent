@@ -46,6 +46,8 @@ def overlay_state(v: Any) -> Optional[Dict[str, Any]]:
         if not (isinstance(x, int) and not isinstance(x, bool) and 0 <= x <= hi):
             return None
         out[k] = x
+    if v.get("udp") == "dial_in_peer":                  # developer3 (udp_sources, c): the closed word only
+        out["udp"] = "dial_in_peer"
     return out
 
 

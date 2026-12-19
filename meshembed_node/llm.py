@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import secrets
 import re
 import logging
 import os
@@ -728,6 +729,8 @@ SERVE_MODELS_DIR = Path("/srv/mesh-di/models")
 SERVE_FILES_MAX = 8
 _SERVE_VERIFYING: set = set()
 _SERVE_LOCK = threading.Lock()
+# FB-SCOPE 3a (2026-12-16): ONE background hash read at a time, node-wide, so the read cap is not multiplied across verifies.
+_VERIFY_SLOT = threading.Lock()
 
 
 def _serve_state_path() -> Path:
@@ -777,26 +780,28 @@ def _serve_file_stat(path: Path, owner_uid: int = 0):
 def _serve_hash_and_record(sha: str, path: Path, st, state: Path) -> None:
     """Hash on a quiet disk under the node's read cap (DISK-AWARE), record (size, mtime_ns, ino) only when the digest equals the pin."""
     try:
-        cap = read_cap.cap_from_limits(_current_limits())
-        read_cap.wait_until_idle(cap)
-        read_cap.probe(path, cap)
-        limiter = read_cap.RateLimiter(cap)
-        h = hashlib.sha256()
-        with path.open("rb") as fh:
-            for block in iter(lambda: fh.read(_DOWNLOAD_CHUNK), b""):
-                limiter.wait(len(block))
-                h.update(block)
+        with _VERIFY_SLOT:
+            cap = read_cap.cap_from_limits(_current_limits())
+            read_cap.wait_until_idle(cap)
+            read_cap.probe(path, cap)
+            limiter = read_cap.RateLimiter(cap)
+            h = hashlib.sha256()
+            with path.open("rb") as fh:
+                for block in iter(lambda: fh.read(_DOWNLOAD_CHUNK), b""):
+                    limiter.wait(len(block))
+                    h.update(block)
         good = h.hexdigest() == sha
         if not good:
             log.warning("llm: serve file %s does not hash to its pin; not reporting it (not re-hashed until the file changes)", sha[:12])
         # F1 (auditor 16:30:38Z): a NEGATIVE result is recorded too, keyed by (size, mtime_ns, ino): the same bad file is not re-hashed
         # (18 GB on 187) on every poll, only when it changes.
-        rec = _serve_record(state)
-        rec[sha] = {"size": st.st_size, "mtime_ns": st.st_mtime_ns, "ino": st.st_ino, "ok": good}
-        state.parent.mkdir(parents=True, exist_ok=True)
-        tmp = state.with_name(state.name + ".tmp")
-        tmp.write_text(json.dumps(rec), encoding="utf-8")
-        os.replace(tmp, state)
+        with _SERVE_LOCK:                          # FB-SCOPE 3b: the read-modify-write is one locked step
+            rec = _serve_record(state)
+            rec[sha] = {"size": st.st_size, "mtime_ns": st.st_mtime_ns, "ino": st.st_ino, "ok": good}
+            state.parent.mkdir(parents=True, exist_ok=True)
+            tmp = state.with_name(f"{state.name}.{secrets.token_hex(4)}.tmp")   # unique per write: no shared .tmp
+            tmp.write_text(json.dumps(rec), encoding="utf-8")
+            os.replace(tmp, state)
     except Exception as exc:
         log.info("llm: serve file %s not verified this time (%s)", sha[:12], type(exc).__name__)
     finally:
@@ -818,15 +823,18 @@ def serve_files(catalog: Optional[Dict[str, ModelSpec]] = None, models_dir: Opti
         rec = _serve_record(sp)
         out: List[dict] = []
         for spec in cat.values():
-            if not getattr(spec, "serve_only", False) or not spec.sha256:
+            # FB-SCOPE (2026-12-16): the RECORD covers every catalogue model with a sha and a placed file; the CLAIM (out) stays
+            # serve_only, so routing does not change. Preconditions in _serve_file_stat and placed_record_ok are unchanged.
+            if not spec.sha256:
                 continue
+            serve_only = bool(getattr(spec, "serve_only", False))
             path = d / f"{spec.sha256}.gguf"
             st = _serve_file_stat(path, owner_uid)
             if st is None:
                 continue
             r = rec.get(spec.sha256)
             if isinstance(r, dict) and r.get("size") == st.st_size and r.get("mtime_ns") == st.st_mtime_ns and r.get("ino") == st.st_ino:
-                if r.get("ok", True):
+                if serve_only and r.get("ok", True):
                     out.append({"model_id": spec.model_id, "sha": spec.sha256})
                 continue                                # a recorded NEGATIVE for this exact file: neither reported nor re-hashed (F1)
             with _SERVE_LOCK:

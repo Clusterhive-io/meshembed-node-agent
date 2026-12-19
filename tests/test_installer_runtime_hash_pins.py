@@ -366,10 +366,11 @@ def test_winstash_the_sweep_runs_before_install_after_the_restart_and_in_the_ota
     assert body.index('$NodePython = "python"') < i_func < i_before < i_detect      # defined after NodePython; swept first
     i_restart = body.index('Ok "Daemon restarted on the new code')
     assert body.index('Remove-RuntimeStash "after the restart"', i_restart) - i_restart < 200
-    ota = body[body.index('$restartCmd = "Start-Sleep -Seconds 8;'):body.index("Start-Process powershell -WindowStyle Hidden")]
-    assert "-match '\" + $RuntimeStashPattern + \"'" in ota and "Remove-Item -Recurse -Force" in ota
-    assert "`$_.Name" in ota                              # escaped: the helper, not the installer, evaluates $_
-    assert ".Replace(\"'\", \"''\")" in ota               # a site path with an apostrophe stays one quoted string
+    # WIN-STASH-RECUR (developer3, 2026-12-16): the OTA helper is a written ota-restart.ps1 (not a -Command string); its
+    # sweep is a bounded retry loop that logs each step; the site, pattern and log path are quoted into the file
+    ota = body[body.index("$helperBody = @'"):body.index("Start-Process powershell -WindowStyle Hidden")]
+    assert "$pattern = '__PATTERN__'" in ota and "-match $pattern" in ota and "Remove-Item -LiteralPath $d.FullName -Recurse -Force" in ota
+    assert ".Replace('__SITE__', ([string]$otaSite).Replace(\"'\", \"''\"))" in ota   # a site path with an apostrophe stays one quoted string
     # every removal is logged (or the in-use case warned); none can stop the install
     fn = body[i_func:i_before]
     assert "Info \"removed pip's stash" in fn and "Warn \"pip's stash" in fn and "-ErrorAction Stop" in fn

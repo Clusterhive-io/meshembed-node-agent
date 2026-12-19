@@ -126,7 +126,7 @@ class FakeOverlay:
         self.log.append("configured")
         return out
 
-    def firewall(self, peers, *, listener, udp_sources=(), rpc=True):
+    def firewall(self, peers, *, listener, udp_sources, rpc=True):
         self.log.append(("firewall", tuple(peers), listener) if rpc else ("firewall", tuple(peers), listener, "no-rpc"))
         return ""
 

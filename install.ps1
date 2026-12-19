@@ -293,7 +293,7 @@ if ($NodePython -ne "python") { Info "Self-update: the daemon runs $NodePython" 
 # were already on, forever, with no error. PACKAGE_SOURCE is kept as an alias so
 # a node still running an older daemon keeps working.
 # Fallback only for a bare `irm | iex` install; OTA passes MESHEMBED_RELEASE_TAG.
-$ReleaseTag = if ($env:MESHEMBED_RELEASE_TAG) { $env:MESHEMBED_RELEASE_TAG } else { "v0.3.91" }
+$ReleaseTag = if ($env:MESHEMBED_RELEASE_TAG) { $env:MESHEMBED_RELEASE_TAG } else { "v0.3.92" }
 $PackageSource = if ($env:MESHEMBED_PACKAGE_URL) {
     $env:MESHEMBED_PACKAGE_URL
 } elseif ($env:MESHEMBED_PACKAGE_SOURCE) {
@@ -1263,13 +1263,43 @@ if ($UpgradeOnly -and $existingTask7 -and (Test-NodePaused)) {
         # upgrade (admin). So spawn a DETACHED helper that waits for the daemon
         # to exit, then restarts the task. Deterministic, no admin, independent
         # of the task's restart settings. (Stop+Start is single-instance safe.)
-        $restartCmd = "Start-Sleep -Seconds 8; Stop-ScheduledTask -TaskName '$taskName' -ErrorAction SilentlyContinue; Start-ScheduledTask -TaskName '$taskName'"
+        # WIN-STASH-RECUR (developer3, design 15235e062a0b; auditor GO 14:29:43Z; re-read 17:28:59Z): the helper stays IN
+        # MEMORY. Its body goes to the child powershell in an environment variable and runs through -Command (no file on
+        # disk, no -File, no -ExecutionPolicy: AppLocker/WDAC and EDR flag both). It writes its steps to ota-restart.log
+        # (append-only; steps, counts and stash dir NAMES; exception TYPE only), retries the sweep 5 x 3 s, and logs the
+        # final count. Every value is one single-quoted PowerShell string ('' escapes a quote).
         $otaSite = Get-NodeSitePackages
-        if ($otaSite) {   # WIN-STASH: the old daemon has exited by now, so its stash can go
-            $restartCmd += "; Start-Sleep -Seconds 3; Get-ChildItem -LiteralPath '" + $otaSite.Replace("'", "''") + "' -Directory -Force -ErrorAction SilentlyContinue | Where-Object { `$_.Name -match '" + $RuntimeStashPattern + "' } | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue"
-        }
-        Start-Process powershell -WindowStyle Hidden -ArgumentList '-NoProfile','-Command',$restartCmd | Out-Null
-        Ok "Auto-update: daemon will restart on the new code in ~10s."
+        $otaLog = Join-Path $configDir 'ota-restart.log'
+        $helperBody = @'
+$ErrorActionPreference = 'Continue'
+$log = '__LOG__'
+$site = '__SITE__'
+$pattern = '__PATTERN__'
+$task = '__TASK__'
+function Log([string]$m) { try { Add-Content -LiteralPath $log -Encoding UTF8 -Value ("{0} {1}" -f (Get-Date -Format o), $m) } catch {} }
+function StashLeft { @(Get-ChildItem -LiteralPath $site -Directory -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -match $pattern }) }
+Log 'ota-restart: helper start'
+Start-Sleep -Seconds 8
+Stop-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue
+Start-ScheduledTask -TaskName $task
+Log 'ota-restart: task restarted'
+if (-not $site) { Log 'ota-restart: sweep skipped, site-packages not found'; exit 0 }
+for ($try = 1; $try -le 5; $try++) {
+    Start-Sleep -Seconds 3
+    $left = StashLeft
+    if ($left.Count -eq 0) { Log "ota-restart: sweep try $try, no stash left"; exit 0 }
+    foreach ($d in $left) {
+        try { Remove-Item -LiteralPath $d.FullName -Recurse -Force -ErrorAction Stop; Log "ota-restart: sweep try $try removed $($d.Name)" }
+        catch { Log "ota-restart: sweep try $try, $($d.Name) still there ($($_.Exception.GetType().Name))" }
+    }
+}
+Log "ota-restart: sweep end, $((StashLeft).Count) stash dir(s) left"
+'@
+        $helperBody = $helperBody.Replace('__LOG__', $otaLog.Replace("'", "''")).Replace('__SITE__', ([string]$otaSite).Replace("'", "''")).Replace('__PATTERN__', $RuntimeStashPattern.Replace("'", "''")).Replace('__TASK__', $taskName.Replace("'", "''"))
+        $env:MESHEMBED_OTA_HELPER = $helperBody
+        Start-Process powershell -WindowStyle Hidden -ArgumentList '-NoProfile','-Command','& ([scriptblock]::Create($env:MESHEMBED_OTA_HELPER))' | Out-Null
+        Remove-Item Env:\MESHEMBED_OTA_HELPER -ErrorAction SilentlyContinue
+        Ok "Auto-update: daemon will restart on the new code in ~10s (restart log: $otaLog)."
     } else {
         Stop-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
         Start-Sleep -Seconds 2

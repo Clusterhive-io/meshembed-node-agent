@@ -24,7 +24,7 @@ import re
 import stat
 import subprocess
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 IFACE = "meshdi0"
 WG_DIR = Path("/etc/meshembed-node/wg")
@@ -139,14 +139,49 @@ def configure(body: Dict[str, Any], me: str, own_pubkey: str, *, wg_dir: Path = 
     return {"iface": IFACE, "own_ip": own_ip, "peers": peers, "listener": listener}
 
 
-def firewall(peers: Iterable[str], *, listener: bool, udp_sources: Iterable[str] = (),
+def listener_of(body: Dict[str, Any], me: str) -> bool:
+    """This node listens iff its own plan member has an endpoint (the same rule as configure(); pure, before any host change)."""
+    own = [m for m in body.get("members", []) if m.get("node_id") == me]
+    return bool(own) and own[0].get("endpoint") is not None
+
+
+def udp_source_plan(body: Dict[str, Any], me: str, listener: bool) -> Tuple[Optional[List[str]], Optional[str]]:
+    """udp_sources for the WireGuard listen port (developer3, rule of auditor-3 07:35:22Z + auditor MAIN 07:34:12Z).
+
+    Not a listener: ([], None) -- no listen rule is written. A listener with NO peer at all: refused (udp_sources_empty).
+    A listener whose peers ALL have an endpoint: their hosts only (sources = the members). A listener with ANY dial-in
+    peer (no endpoint): None, meaning the rate-limited any-source accept, with the NAMED reason "dial_in_peer" returned
+    for the overlay state and the report (the LOW stays, now visible). Never an empty list for a listener."""
+    if not listener:
+        return [], None
+    peers = [m for m in body.get("members", []) if m.get("node_id") != me]
+    if not peers:
+        raise Refused("udp_sources_empty")
+    if all(m.get("endpoint") for m in peers):
+        hosts: List[str] = []
+        for m in peers:                                   # U2 (auditor-3 07:39:10Z, auditor MAIN 07:39:40Z): IPv4 only, named refusal
+            host = str(m["endpoint"]).rsplit(":", 1)[0]
+            try:
+                hosts.append(str(ipaddress.IPv4Address(host)))
+            except ValueError:
+                raise Refused("bad_endpoint")
+        return hosts, None
+    return None, "dial_in_peer"
+
+
+def firewall(peers: Iterable[str], *, listener: bool, udp_sources: Optional[Iterable[str]],
              runner: Runner = run, netns: Optional[str] = None, rpc: bool = True) -> str:
     """The nft table for this plan (replaces any previous one). Returns the ruleset text applied.
     rpc=False (WG-ALWAYS P2, WG-8: the STANDING overlay): no accept for the ggml RPC port at all, so even if something listened on
     it, no peer could reach it through meshdi0; a split plan rebuilds the table with rpc=True."""
     pre = ["ip", "netns", "exec", netns] if netns else []
     peer_set = ", ".join(str(ipaddress.ip_address(p)) for p in peers) or "127.0.0.255"
-    src = [str(ipaddress.ip_address(s)) for s in udp_sources]
+    # udp_sources is REQUIRED (no default): None = any source, the caller's explicit dial-in case (the reason recorded by the
+    # caller); a LISTENER with an EMPTY list is refused. No silent any-source default.
+    srcs = None if udp_sources is None else list(udp_sources)
+    if listener and srcs is not None and not srcs:
+        raise Refused("udp_sources_empty")
+    src = [] if srcs is None else [str(ipaddress.ip_address(s)) for s in srcs]
     udp = ""
     if listener:
         # auditor 08:05Z (option ii + recommendation): any source while listening, but HANDSHAKE

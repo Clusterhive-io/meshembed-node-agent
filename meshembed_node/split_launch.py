@@ -880,12 +880,17 @@ def build_overlay(body: Dict[str, Any], me: str, pub: str, ovl, state: Path) -> 
     """Bring meshdi0 up for a VERIFIED overlay plan. The firewall has NO accept for the RPC port (WG-8: the ggml RPC server has no
     authentication, so nothing may listen on, or be reachable through, meshdi0 outside a live split plan); no unit is started."""
     from . import split_overlay_node as _real_ovl
+    try:                                                                  # developer3 (udp_sources): refuse BEFORE any host change
+        src, udp_reason = _real_ovl.udp_source_plan(body, me, _real_ovl.listener_of(body, me))
+    except _real_ovl.Refused as e:
+        raise Refused(str(e))
     try:
         cfg = ovl.configure(body, me, pub)
     except _real_ovl.Refused as e:
         raise Refused(str(e))
-    ovl.firewall(cfg["peers"], listener=cfg["listener"], udp_sources=(), rpc=False)
-    _result(state, "applied.json", {"plan_id": body["plan_id"], "expires_at": int(body["expires_at"]), "kind": "overlay"})
+    ovl.firewall(cfg["peers"], listener=cfg["listener"], udp_sources=src, rpc=False)
+    _result(state, "applied.json", {"plan_id": body["plan_id"], "expires_at": int(body["expires_at"]), "kind": "overlay",
+                                    **({"udp_reason": udp_reason} if udp_reason else {})})
     return "overlay_up"
 
 
@@ -956,7 +961,10 @@ def overlay_report(state: Path, ovl) -> Optional[Dict[str, Any]]:
         word = "split" if applied.get("plan_id") else "down"
     else:
         return None
-    return {"state": word, "peers": int(st.get("peers", 0)), "peers_seen": int(st.get("seen", 0)), "expires_at": exp}
+    out = {"state": word, "peers": int(st.get("peers", 0)), "peers_seen": int(st.get("seen", 0)), "expires_at": exp}
+    if applied.get("udp_reason") == "dial_in_peer":      # developer3 (udp_sources, c): a closed WORD, no address, no key
+        out["udp"] = "dial_in_peer"
+    return out
 
 
 def housekeeping(state: Path, revoke: Optional[Path], owner_uid: int, now: float, ovl, systemctl=None,
@@ -1059,12 +1067,17 @@ def run_once(request: Path, owner: str, *, state: Path = STATE_DIR, now: Optiona
             code = apply_overlay(env, body, me, pub, ovl, state, now)
             _note_overlay()
             return code
+        try:                                            # developer3 (udp_sources): refuse BEFORE any host change
+            src, udp_reason = _real_ovl.udp_source_plan(body, me, _real_ovl.listener_of(body, me))
+        except _real_ovl.Refused as e:
+            raise Refused(str(e))
         try:
             cfg = ovl.configure(body, me, pub)          # own-key check, then meshdi0 from the plan
         except _real_ovl.Refused as e:
             raise Refused(str(e))
-        ovl.firewall(cfg["peers"], listener=cfg["listener"], udp_sources=())
-        _result(state, "applied.json", {"plan_id": body["plan_id"], "expires_at": int(body["expires_at"])})
+        ovl.firewall(cfg["peers"], listener=cfg["listener"], udp_sources=src)
+        _result(state, "applied.json", {"plan_id": body["plan_id"], "expires_at": int(body["expires_at"]),
+                                        **({"udp_reason": udp_reason} if udp_reason else {})})
         if body["kind"] == "probe":                     # a probe needs only the overlay (the daemon measures)
             _result(state, "last-result.json", {"plan_id": body["plan_id"], "role": "probe", "result": "ok",
                                                 "code": "probe_overlay_up", "at": int(now),
