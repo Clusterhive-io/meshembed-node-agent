@@ -753,3 +753,34 @@ def test_housekeeping_returns_revoke_refused_and_does_not_loop(box):
     assert L.housekeeping(box["state"], revoke, os.getuid(), NOW, box["ovl"]) == "revoke_refused:request_not_json"
     assert not revoke.exists()
     assert L.housekeeping(box["state"], revoke, os.getuid(), NOW, box["ovl"]) != "revoke_refused:request_not_json"   # a second call is clean
+
+
+def test_split_running_sees_the_record_the_launcher_writes(box):
+    """auditor-3 23:42:12Z: the record is the launcher's own (no hand-made kind). A split stage: running. Revoked: not."""
+    box["put"](_env())
+    assert box["run"]() == "stage_started"
+    applied = json.loads((box["state"] / "applied.json").read_text())
+    assert applied["kind"] in ("primary", "twin", "serve")                      # the launcher writes the kind now
+    assert H.split_running(state_dir=box["state"], now=time.time()) is True
+    rv = box["tmp"] / "split-revoke"
+    rv.write_text(json.dumps({"plan_id": applied["plan_id"]}))
+    os.chmod(rv, 0o600)
+    assert box["run"](revoke=rv) == "revoked_torn_down"
+    assert H.split_running(state_dir=box["state"], now=time.time()) is False
+
+
+def test_split_running_is_false_for_the_launchers_probe_record(box):
+    """auditor-3 23:44:32Z: a probe is not a split. The launcher's own record for a probe plan: the kind is written, and
+    split_running() is False (a probe loads no model, so it must not hold memory back for an hour)."""
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    k = Ed25519PrivateKey.from_private_bytes(bytes.fromhex(GOLD["seed_hex"]))
+    body = {"v": 3, "type": "meshembed.split_plan", "kind": "probe", "plan_id": "sp-probe00000000000000000q",
+            "job_id": None, "model_sha": None, "coordinator": None,
+            "members": [{"node_id": n, "overlay_ip": ip, "wg_pubkey": WG, "layers": None, "endpoint": None}
+                        for n, ip in (("coord", "10.44.0.1"), ("me", "10.44.0.2"))],
+            "expires_at": int(NOW) + 3600, "nonce": os.urandom(16).hex(), "n_layer": None, "ngl": None, "ts": None}
+    box["put"]({"plan": body, "sig": base64.b64encode(k.sign(V.canonical(body))).decode(), "kid": "v1"})
+    assert box["run"]() == "probe_overlay_up"
+    applied = json.loads((box["state"] / "applied.json").read_text())
+    assert applied["kind"] == "probe"
+    assert H.split_running(state_dir=box["state"], now=time.time()) is False

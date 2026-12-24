@@ -95,32 +95,24 @@ def test_sp2_a_serve_plan_whose_signed_set_is_not_this_hosts_is_refused(host, ow
         L.derive(_body(host["own"]), "node-stage", {"10.44.0.2"}, host["tmp"] / "models", own_set=own)
 
 
-def test_k4_3_the_cache_is_on_only_when_every_condition_holds(host):
+def test_a_serve_stage_never_uses_the_cache_even_when_every_k4_3_condition_holds(host):
+    # A (auditor-3 21:15:02Z): the old K4-3 answer was "--cache" here (the negative control: this fails on the old code)
     assert _apply(host, _params(host)) == "stage_started"
-    assert _flag(host) == "--cache"
-
-
-@pytest.mark.parametrize("breaker", ["no_markers", "dir_0755", "dir_symlink", "dir_other_owner", "set_changed",
-                                     "second_lib_without_markers"])
-def test_k4_3_any_miss_means_no_cache_never_a_refusal(host, breaker):
-    kw = {}
-    if breaker == "no_markers":
-        host["lib"].write_bytes(b"\x7fELF upstream ggml-rpc, no re-hash")
-    elif breaker == "dir_0755":
-        os.chmod(host["cache"], 0o755)
-    elif breaker == "dir_symlink":
-        real = host["tmp"] / "real-cache"
-        real.mkdir(mode=0o700)
-        host["cache"].rmdir()
-        host["cache"].symlink_to(real)
-    elif breaker == "dir_other_owner":
-        kw["uid_of"] = lambda n: os.getuid() + 1
-    elif breaker == "second_lib_without_markers":                        # one good + one upstream library: NO cache
-        (host["srv"] / "bin" / "libggml-rpc.so.0.27.0").write_bytes(b"\x7fELF upstream, no re-hash")
-    elif breaker == "set_changed":                                         # the host's set moved after derive
-        (host["srv"] / "MANIFEST.runtime-set.sha256").write_text("other  ./x\n")
-    assert _apply(host, _params(host), **kw) == "stage_started"
     assert _flag(host) == ""
+
+
+def test_a_batch_plan_gets_no_cache_either_when_every_k4_3_condition_holds(host):
+    assert _apply(host, _params(host, kind="primary")) == "stage_started"
+    assert _flag(host) == ""
+
+
+def test_a_serve_start_purges_a_leftover_cache_even_when_coordinator_and_model_are_unchanged(host):
+    _apply(host, _params(host))                                      # the first start records the owner
+    rpc = host["cache"] / "rpc"
+    rpc.mkdir()
+    (rpc / "sha256t-0000000000000003").write_bytes(b"w")
+    _apply(host, _params(host))                                      # same owner, a serve start: purged
+    assert not rpc.exists()
 
 
 def test_cap2_the_stage_memory_max_is_the_signed_share_clamped_by_the_host(host):
@@ -136,13 +128,13 @@ def test_sd6_a_coordinator_or_model_change_purges_the_cache(host):
     rpc = host["cache"] / "rpc"
     rpc.mkdir()
     (rpc / "sha256t-0000000000000001").write_bytes(b"w")
-    _apply(host, _params(host))
+    _apply(host, _params(host, kind="primary"))
     assert not rpc.exists()                                                # first start: no record -> purge
     rpc.mkdir()
     (rpc / "sha256t-0000000000000002").write_bytes(b"w")
-    _apply(host, _params(host))
-    assert rpc.exists()                                                    # same coordinator + model: kept
-    _apply(host, _params(host, model_sha="ef" * 32))
+    _apply(host, _params(host, kind="primary"))
+    assert rpc.exists()                                                    # same coordinator + model: kept (batch: owner rule)
+    _apply(host, _params(host, kind="primary", model_sha="ef" * 32))
     assert not rpc.exists()                                                # another model: purged
 
 

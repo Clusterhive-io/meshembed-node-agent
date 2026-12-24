@@ -11,7 +11,9 @@ import os
 import platform
 import threading
 import time
-from typing import List, Optional, Tuple
+from pathlib import Path
+from typing import Any, List, Optional, Tuple
+import weakref
 
 import numpy as np
 
@@ -185,6 +187,135 @@ def _is_cuda_oom(exc: Exception) -> bool:
     )
 
 
+def embed_idle_ttl_s() -> float:
+    """B2 (2026-12-23): seconds an unused embedding model stays resident before the node gives its memory back.
+    The same 300 s as the generation side (llm.idle_ttl_s); MESHEMBED_EMBED_IDLE_TTL_S overrides it, 0 keeps it resident."""
+    try:
+        return float(os.environ.get("MESHEMBED_EMBED_IDLE_TTL_S", "300") or 0)
+    except ValueError:
+        return 300.0
+
+
+def room_check_on() -> bool:
+    """B1 switch (auditor-3 23:29:59Z): MESHEMBED_EMBED_ROOM_CHECK=0 turns the room question off entirely. Every model is
+    then offered and loaded as before part B, with no memory reading at all. Default on."""
+    return os.environ.get("MESHEMBED_EMBED_ROOM_CHECK", "1").strip() != "0"
+
+
+# B1 (auditor-3 22:09:37Z, 22:23:11Z): the room rule. Need = the pinned files of the model times EMBED_RAM_FACTOR. Room =
+# available memory (membudget: every system) minus the owner's reserve minus what a running split unit may still take,
+# covers the need. EMBED_RAM_FACTOR = 1.0: measured on sentence-transformers 6.3.0 (the nodes' version), one model with
+# 32-bit weights: 459 MiB added in memory (RssAnon 361.7 + RssFile 96.9) for files of about 470 MiB (factor 0.98, rounded
+# up to 1.0). A model stored in 16-bit weights takes about twice its file once loaded: the factor for it is not measured.
+EMBED_RAM_FACTOR = 1.0
+SPLIT_UNITS = ("meshembed-di-stage", "meshembed-di-serve-coord", "meshembed-di-serve-probe")
+_TLS = threading.local()                         # per worker thread: the load time of its last encode (c: load_ms)
+_UNREAD = object()                               # B1: readings not read yet (None = read, and they failed)
+MIB = 1024.0 * 1024.0
+
+
+def last_encode_load_seconds() -> float:
+    return float(getattr(_TLS, "load_s", 0.0) or 0.0)
+
+
+def _dir_bytes(path) -> int:
+    """The size of a verified model directory, taken once (the room rule reads it, never the files again)."""
+    return sum(f.stat().st_size for f in Path(path).rglob("*") if f.is_file())
+
+
+def embed_readings() -> Optional[Tuple[float, float, float]]:
+    """(available MB, the owner's reserve MB, what a running split unit may still take MB), read ONCE per call. None when
+    any of them cannot be read: no room, fail closed. Works on Linux, Windows and macOS (membudget)."""
+    try:
+        from .membudget import available_mb
+        avail = float(available_mb())
+    except Exception:
+        return None
+    try:
+        from .llm import ram_reserve_gb
+        reserve = float(ram_reserve_gb()) * 1024.0
+    except Exception:
+        return None
+    try:
+        from . import split_handoff
+        split_on = split_handoff.split_running()
+    except Exception:
+        return None
+    headroom = _split_headroom_mb() if split_on else 0.0
+    if headroom is None:
+        return None
+    return avail, reserve, headroom
+
+
+def _fmt_mb(value) -> str:
+    """A MiB figure for a log line: one decimal, or None when it was not read."""
+    return "None" if value is None else f"{float(value):.1f}"
+
+
+def embed_room_ok(name: str, readings=None, size_bytes=None) -> bool:
+    """B1: is there room to hold `name` now? readings = (available, reserve, headroom) in MB; size_bytes = the verified
+    size of the model's files. Anything missing is no room (fail closed)."""
+    if readings is None or size_bytes is None or not EMBED_RAM_FACTOR:
+        return False
+    avail, reserve, headroom = readings
+    need = size_bytes * EMBED_RAM_FACTOR / MIB
+    return avail - reserve - headroom >= need
+
+
+def _split_headroom_mb() -> Optional[float]:
+    """What the running split units may still take: MemoryMax minus MemoryCurrent, for each unit that runs. A unit whose
+    limit or usage cannot be read, or that has no limit, gives None (no room while a split runs)."""
+    import subprocess
+    total = 0.0
+    for unit in SPLIT_UNITS:
+        try:
+            out = subprocess.run(["systemctl", "show", "-p", "ActiveState", "-p", "MemoryMax", "-p", "MemoryCurrent",
+                                  f"{unit}.service"], capture_output=True, text=True, timeout=10, check=False).stdout
+        except (OSError, subprocess.SubprocessError):
+            return None
+        kv = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+        if kv.get("ActiveState") != "active":
+            continue
+        try:
+            total += max(0.0, (int(kv["MemoryMax"]) - int(kv["MemoryCurrent"])) / (1024.0 * 1024.0))
+        except (KeyError, ValueError):
+            return None
+    return total
+
+
+def _malloc_trim() -> bool:
+    """B3: ask glibc to hand the freed heap back to the OS. Linux only; elsewhere it is not done and says so."""
+    import ctypes
+    import sys
+    if not sys.platform.startswith("linux"):
+        return False
+    try:
+        return bool(ctypes.CDLL("libc.so.6").malloc_trim(0))
+    except (OSError, AttributeError):
+        return False
+
+
+def _library_version() -> str:
+    try:
+        from importlib.metadata import version
+        return version("sentence-transformers")
+    except Exception:
+        return "unknown"
+
+
+def _drop_model(st) -> None:
+    """B (auditor-3 22:17:52Z): sentence-transformers' model card points back at the model, and that pair stays alive after
+    `del` and gc. Cutting the link lets the model, its network and its tokenizer be freed. Called before EVERY way a model
+    is dropped (idle, split, LRU, out-of-memory, the owner's list). An encode does not use the card (checked in the library).
+    Never fails: a model without a card is simply dropped."""
+    card = getattr(st, "model_card_data", None)
+    if card is not None:
+        try:
+            card.model = None
+        except Exception:
+            pass
+
+
 def _free_accelerator_memory() -> None:
     """gc first (the model refs must actually die), then hand torch's reserved
     blocks back to the driver. Safe no-op on CPU/MPS or without torch."""
@@ -310,6 +441,10 @@ except ImportError:
     _HAVE_ST = False
 
 
+# B: the in-flight counter is guarded by a module lock, so an encoder built without its constructor still works.
+_BUSY_LOCK = threading.Lock()
+
+
 class Encoder:
     """Multimodel encoder with a bounded LRU cache.
 
@@ -332,6 +467,12 @@ class Encoder:
     unchanged; the worker uses `encode(model_name=...)` to pick a
     per-assignment model when it differs from the default.
     """
+    _busy = 0                                  # encodes in flight (B2: a model in use is never released)
+    _last_encode_at = 0.0                      # monotonic time the last encode ended (B2)
+    _release_pending = False                   # a release for a split that timed out: done when the last encode ends
+    _idle_release_off = False                  # set when an idle release left a model alive (the self-check): no more idle releases
+    _room_check = staticmethod(lambda name=None, readings=None, size_bytes=None: True)   # B1: the worker sets the real one
+
 
     def __init__(self, model_name: str, preload: bool = True) -> None:
         import os
@@ -375,6 +516,15 @@ class Encoder:
         # model_ids -- preload them, evict others, refuse lazy-loads outside the
         # set. None = serve default + lazy-load any (the historical behaviour).
         self._pinned: Optional[set] = None
+        # B (2026-12-23): _busy counts encodes in flight; _last_encode_at is when the last one ended (monotonic seconds).
+        self._busy = 0
+        self._last_encode_at = time.monotonic()
+        # B4: one lock per model name while it loads, so two requests for the same model load it once.
+        self._load_guards: dict = {}
+        # B1: "is there room for the models now?" (a split stage running = no). Default: always room.
+        self._room_check = lambda name=None, readings=None, size_bytes=None: True
+        # B1 (auditor-3 22:23:11Z): the verified size of each model's files, taken once when they are verified
+        self._size_by_model: dict = {}
 
         # preload=True keeps the old eager behaviour (used by tests / direct
         # callers). The daemon passes preload=False and loads the default model
@@ -388,7 +538,9 @@ class Encoder:
         thread; once it completes, installed_models() includes the default and
         the next poll reports it so the backend starts routing work."""
         try:
-            self._ensure_loaded(self.default_model_name, eager=True)
+            # B4 (auditor-3 21:57:00Z, change c): the start loads NOTHING. The files are verified on disk and the sha
+            # is known, so the node can offer the model; the first request loads it.
+            self._ensure_on_disk(self.default_model_name)
         except Exception as exc:  # never let the preload thread crash silently
             log.warning("encoder.preload_failed model=%s exc=%s",
                         self.default_model_name, exc)
@@ -424,6 +576,7 @@ class Encoder:
             # ELIGIBLE in installed_models(), so the backend still routes any of
             # them -- an evicted one just lazy-loads on its next job.
             for name in [k for k in list(self._cache) if k not in new_set]:
+                _drop_model(self._cache[name][0])
                 del self._cache[name]
         if unchanged:
             return
@@ -439,11 +592,6 @@ class Encoder:
                 self._ensure_on_disk(name)
             except Exception as exc:
                 log.warning("encoder.field_of_play.not_on_disk model=%s exc=%s", name, exc)
-        for name in desired[: self._cache_size]:
-            try:
-                self._ensure_loaded(name, eager=True)
-            except Exception as exc:
-                log.warning("encoder.field_of_play.warm_failed model=%s exc=%s", name, exc)
 
     # ---- backward-compatible accessors -------------------------------
     @property
@@ -484,6 +632,9 @@ class Encoder:
             resident = {n: (sha, lu) for n, (_st, sha, lu) in self._cache.items()}
             served = list(self._served) if self._served is not None else None
             sha_map = dict(self._sha_by_model)
+        readings = None
+        if room_check_on() and any(n not in resident for n in (served if served is not None else list(sha_map))):
+            readings = embed_readings()                 # read ONCE for this poll (B1, auditor-3 22:23:11Z)
         if served is not None:
             out = []
             # NODE-EP5 (auditor EP-5 2026-11-09T08:09:43Z): an owner-ticked id the signed pin table cannot load is NOT
@@ -498,11 +649,50 @@ class Encoder:
                 else:
                     sha, last_used = sha_map.get(name, ""), 0.0
                 out.append({"model_id": name, "sha": sha or "", "last_used_at": last_used})
-            return out
-        return [
+            # B1: a model without room is not offered on this poll; they come back when there is room. No new code.
+            return self._offer_with_room(out, readings)
+        out = [
             {"model_id": name, "sha": sha or "", "last_used_at": last_used}
             for name, (sha, last_used) in resident.items()
         ]
+        # 4a (auditor-3 21:57:00Z): a model released for idleness stays OFFERED: its sha is verified on disk and
+        # known in sha_map, so the backend keeps routing it and the next request loads it again.
+        seen = {o["model_id"] for o in out}
+        for name, sha in sha_map.items():
+            if name not in seen and sha:
+                out.append({"model_id": name, "sha": sha, "last_used_at": 0.0})
+        return self._offer_with_room(out, readings)
+
+    def _offer_with_room(self, out: List[dict], readings) -> List[dict]:
+        """B1: the models with room. The log says when the set CHANGES, not at every poll: one line when a sized model
+        loses room (each one with its own need), one when an offered model has room again. A model whose size is not
+        known yet (being verified) is not offered and is not logged: that is not a memory question. Switch off: nothing."""
+        if not room_check_on():
+            return out
+        offered = [o for o in out if self.room(o["model_id"], readings)]
+        offered_ids = {o["model_id"] for o in offered}
+        sizes = getattr(self, "_size_by_model", {})
+        resident = getattr(self, "_cache", {})
+        sized_missing = {
+            o["model_id"] for o in out
+            if (o["model_id"] in sizes or o["model_id"] in resident) and o["model_id"] not in offered_ids
+        }
+        before = getattr(self, "_room_missing", frozenset())
+        new = sorted(sized_missing - before)
+        back = sorted(n for n in offered_ids if n in before)      # only models still on the list and offered now
+        self._room_missing = frozenset(sized_missing)
+        if new:
+            avail, reserve, headroom = readings if readings is not None else (None, None, None)
+            per_model = ",".join(
+                f"{n}:{_fmt_mb(sizes.get(n, 0) * EMBED_RAM_FACTOR / MIB)}" for n in new
+            )
+            log.warning(
+                "encoder.no_room models=%s available_mb=%s reserve_mb=%s split_mb=%s",
+                per_model, _fmt_mb(avail), _fmt_mb(reserve), _fmt_mb(headroom),
+            )
+        if back:
+            log.warning("encoder.room_again models=%s", ",".join(back))
+        return offered
 
     def encode(
         self,
@@ -519,8 +709,41 @@ class Encoder:
         backend can reject the result in strict-sha mode.
         """
         name = model_name or self.default_model_name
-        t0 = time.perf_counter()
+        with _BUSY_LOCK:
+            self._busy += 1
+        try:
+            return self._encode_one(name, texts)
+        finally:
+            with _BUSY_LOCK:
+                self._busy -= 1
+            self._last_encode_at = time.monotonic()
+            if self._release_pending and not self._busy:
+                self.release_for_split(wait_s=0.0)
+
+    def _encode_one(self, name: str, texts: List[str]) -> Tuple[List[List[float]], float, str]:
+        # B1: no room for a model that is not resident: it is not loaded now; the item fails with its cause named.
+        _TLS.load_s = 0.0
+        test_hash = os.environ.get("MESHEMBED_TEST_HASH_EMBED") == "1"
+        pinned = getattr(self, "_pinned", None)
+        outside_list = pinned is not None and name not in pinned
+        if _HAVE_ST and not test_hash and not outside_list:
+            # A model outside the owner's list is refused BEFORE any download (auditor-3 22:29:00Z): the refusal in
+            # _load_unlocked stands. Otherwise a model not verified yet is verified first (22:26:29Z), then room is asked.
+            if name not in getattr(self, "_size_by_model", {}):
+                try:
+                    self._ensure_on_disk(name)
+                except Exception:
+                    pass
+            if name in getattr(self, "_size_by_model", {}) or name in getattr(self, "_cache", {}):
+                if not self.room(name):
+                    raise RuntimeError(f"embedding_no_room:{name}")
+            # else: its size cannot be known; the load below goes on, and that load can only verify the same files
+
+        t_load = time.perf_counter()
         st_instance, sha = self._get_or_load(name)
+        _TLS.load_s = time.perf_counter() - t_load          # c: the load time, for load_ms
+        # 4b (auditor-3 21:57:00Z): the clock starts AFTER the load, so a load does not enter the encode time.
+        t0 = time.perf_counter()
         if st_instance is not None:
             try:
                 vecs = st_instance.encode(
@@ -572,10 +795,99 @@ class Encoder:
         with self._lock:
             evicted = [n for n in list(self._cache) if n != keep]
             for n in evicted:
+                _drop_model(self._cache[n][0])
                 del self._cache[n]
         if evicted:
             log.warning("encoder.oom_evict models=%s", ",".join(evicted))
         _free_accelerator_memory()
+
+    # ---- B: room, idle release, release for a split -------------------
+    def set_room_check(self, fn) -> None:
+        """B1: install the room predicate (True = there is room for the models; a split stage running = False)."""
+        self._room_check = fn
+
+    def room(self, name: Optional[str] = None, readings=_UNREAD) -> bool:
+        """B1: is there room for `name` (None = any model)? A model already in memory needs nothing and is always offered.
+        `readings` is read once per poll by installed_models; a single model reads them here. Anything unreadable: no room."""
+        if not room_check_on():                     # MESHEMBED_EMBED_ROOM_CHECK=0: no room question, no memory reading
+            return True
+        if name is not None:
+            try:
+                with self._lock:
+                    if name in self._cache:
+                        return True
+            except AttributeError:                  # a bare encoder (no constructor): nothing is resident
+                pass
+        try:
+            if readings is _UNREAD:
+                readings = embed_readings() if name is not None else None
+            size = getattr(self, "_size_by_model", {}).get(name) if name is not None else None
+            return bool(self._room_check(name, readings, size))
+        except Exception:
+            return False
+
+    def _release_models(self, names: List[str], reason: str, refs: List[Any]) -> List[str]:
+        """Give the models' memory back: gc, the accelerator release, and the heap trim (B3). The sha stays known.
+        Self-check (auditor-3 22:19:41Z): a model still alive after the release is one WARNING with the library version;
+        an idle release then stops for the rest of this process (a model is loaded again at the next request as always)."""
+        _free_accelerator_memory()
+        trimmed = _malloc_trim()
+        log.info("encoder.released reason=%s models=%s heap_trim=%s", reason, ",".join(names), trimmed)
+        alive = [n for n, r in zip(names, refs) if r() is not None]
+        if alive:
+            log.warning("encoder.release_failed reason=%s models=%s library=%s",
+                        reason, ",".join(alive), _library_version())
+            if reason == "idle":
+                self._idle_release_off = True
+        return alive
+
+    def release_idle(self, now: Optional[float] = None, ttl: Optional[float] = None) -> bool:
+        """B2: drop every resident model after `ttl` seconds with no encode and none in flight. Never waits for the
+        lock: a busy encoder is skipped and the next poll tries again. Returns True when it released something.
+        Off for the rest of the process once a release has failed its self-check (see _release_models)."""
+        ttl = embed_idle_ttl_s() if ttl is None else ttl
+        if ttl <= 0 or self._idle_release_off:
+            return False
+        t = time.monotonic() if now is None else now
+        if not self._lock.acquire(blocking=False):
+            return False
+        try:
+            if not self._cache or self._busy or t - self._last_encode_at < ttl:
+                return False
+            names = list(self._cache)
+            refs = [weakref.ref(entry[0]) for entry in self._cache.values()]
+            for entry in self._cache.values():
+                _drop_model(entry[0])
+            entry = None                                  # no local may keep the last model alive
+            self._cache.clear()
+        finally:
+            self._lock.release()
+        self._release_models(names, "idle", refs)
+        return True
+
+    def release_for_split(self, wait_s: float = 10.0) -> List[str]:
+        """B1/4d: before the daemon hands a split plan to the launcher, wait (bounded) for encodes in flight, then drop
+        every resident model. Returns the names released (empty when the wait ran out: nothing is released then)."""
+        deadline = time.monotonic() + wait_s
+        while True:
+            with self._lock:
+                if not self._busy:
+                    names = list(self._cache)
+                    refs = [weakref.ref(entry[0]) for entry in self._cache.values()]
+                    for entry in self._cache.values():
+                        _drop_model(entry[0])
+                    entry = None
+                    self._cache.clear()
+                    break
+            if time.monotonic() >= deadline:
+                self._release_pending = True
+                log.warning("encoder.release_for_split: encodes still in flight after %.0f s; release pending", wait_s)
+                return []
+            time.sleep(0.05)
+        self._release_pending = False
+        if names:
+            self._release_models(names, "split", refs)
+        return names
 
     # ---- cache internals ---------------------------------------------
     def _get_or_load(self, name: str) -> Tuple[Optional[object], str]:
@@ -590,6 +902,23 @@ class Encoder:
         return self._ensure_loaded(name, eager=False)
 
     def _ensure_loaded(
+        self, name: str, eager: bool,
+    ) -> Tuple[Optional[object], str]:
+        """B4: a second request for a model that is already loading waits for the first load, then takes its result."""
+        with self._lock:
+            if name in self._cache:
+                st_instance, sha, _ = self._cache[name]
+                return st_instance, sha
+            guard = self.__dict__.setdefault("_load_guards", {}).setdefault(name, threading.Lock())   # a bare encoder too
+        with guard:
+            # The first request in holds the guard and loads; a second one that waited finds the model cached and takes it.
+            with self._lock:
+                if name in self._cache:
+                    st_instance, sha, _ = self._cache[name]
+                    return st_instance, sha
+            return self._load_unlocked(name, eager)
+
+    def _load_unlocked(
         self, name: str, eager: bool,
     ) -> Tuple[Optional[object], str]:
         # Fast path: already cached (held briefly under the lock).
@@ -617,6 +946,7 @@ class Encoder:
         from .embed_pins import PinError, prepare
         try:
             local_dir = prepare(name)
+            self._record_size(name, local_dir)                          # the size, taken once (B1)
         except PinError as exc:
             log.warning("encoder.pin_refused %s", exc)
             return None, ""
@@ -645,7 +975,9 @@ class Encoder:
             # Evict LRU if at capacity.
             _any_evicted = False
             while len(self._cache) >= self._cache_size:
-                evicted, _ = self._cache.popitem(last=False)
+                evicted, evicted_entry = self._cache.popitem(last=False)
+                _drop_model(evicted_entry[0])
+                evicted_entry = None
                 _any_evicted = True
                 log.info("encoder.evict_lru model=%s", evicted)
             self._cache[name] = (st_instance, sha, time.time())
@@ -663,6 +995,14 @@ class Encoder:
         )
         return st_instance, sha
 
+    def _record_size(self, name: str, local_dir) -> None:
+        """B1: the verified size of a model's files, kept once. A bare encoder (no constructor) gets the dictionary here;
+        a failure to size the files never fails the load."""
+        try:
+            self.__dict__.setdefault("_size_by_model", {})[name] = _dir_bytes(local_dir)
+        except Exception:
+            pass
+
     def _ensure_on_disk(self, name: str) -> None:
         """Download a served model's PINNED files and verify them (embed_pins.prepare), WITHOUT loading it into
         VRAM. This is what makes an evicted-but-eligible model routable: installed_models() can report it, and
@@ -674,7 +1014,8 @@ class Encoder:
             return
         from .embed_pins import PinError, prepare, weights_sha
         try:
-            prepare(name)                                  # HF-SQUAT: download by pin + verify, no load
+            local_dir = prepare(name)                      # HF-SQUAT: download by pin + verify, no load
+            self._record_size(name, local_dir)                          # the size, taken once (B1)
         except PinError as exc:
             log.warning("encoder.pin_refused %s", exc)
             return

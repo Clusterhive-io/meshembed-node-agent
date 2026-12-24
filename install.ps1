@@ -293,7 +293,7 @@ if ($NodePython -ne "python") { Info "Self-update: the daemon runs $NodePython" 
 # were already on, forever, with no error. PACKAGE_SOURCE is kept as an alias so
 # a node still running an older daemon keeps working.
 # Fallback only for a bare `irm | iex` install; OTA passes MESHEMBED_RELEASE_TAG.
-$ReleaseTag = if ($env:MESHEMBED_RELEASE_TAG) { $env:MESHEMBED_RELEASE_TAG } else { "v0.3.92" }
+$ReleaseTag = if ($env:MESHEMBED_RELEASE_TAG) { $env:MESHEMBED_RELEASE_TAG } else { "v0.3.93" }
 $PackageSource = if ($env:MESHEMBED_PACKAGE_URL) {
     $env:MESHEMBED_PACKAGE_URL
 } elseif ($env:MESHEMBED_PACKAGE_SOURCE) {
@@ -1260,8 +1260,9 @@ if ($UpgradeOnly -and $existingTask7 -and (Test-NodePaused)) {
         # OTA self-update: the daemon (our parent) exits after we return. Its
         # task's restart-on-failure only fires if it was registered with
         # RestartCount -- older tasks weren't, and we skip re-registration on
-        # upgrade (admin). So spawn a DETACHED helper that waits for the daemon
-        # to exit, then restarts the task. Deterministic, no admin, independent
+        # upgrade (admin). So spawn a DETACHED helper that restarts the task after a fixed
+        # 8 s sleep (it does NOT wait for the daemon to exit; WIN-OTA-HELPER-SELF-KILL C1 corrects this
+        # comment, and the stash of the old runtime is swept by the new daemon at its start). Deterministic, no admin, independent
         # of the task's restart settings. (Stop+Start is single-instance safe.)
         # WIN-STASH-RECUR (developer3, design 15235e062a0b; auditor GO 14:29:43Z; re-read 17:28:59Z): the helper stays IN
         # MEMORY. Its body goes to the child powershell in an environment variable and runs through -Command (no file on

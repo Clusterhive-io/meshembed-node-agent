@@ -254,6 +254,8 @@ def test_pb3_too_little_plan_life_left_is_refused(host):
     (PROBE_ES, COORD_ES.replace("--parallel", "-v --parallel"), False),
     (PROBE_ES, COORD_ES.replace(L.SERVE_SOCK, L.PROBE_SOCK), False),      # the coordinator on the probe's socket
     (PROBE_ES.replace(L.PROBE_SOCK, L.SERVE_SOCK), COORD_ES, False),      # the probe on serve.sock
+    (PROBE_ES.replace(" --ctx-checkpoints 0", ""), COORD_ES, False),     # the flag on the coordinator only (argv_pair_ok, r3 8.1)
+    (PROBE_ES, COORD_ES.replace(" --ctx-checkpoints 0", ""), False),     # the flag on the probe only
     ("", COORD_ES, False), (PROBE_ES, "garbage", False)])
 def test_q_b2_the_two_execstart_lines_may_differ_only_in_the_verbosity_and_the_socket(probe, coord, ok):
     assert L.argv_pair_ok(probe, coord) is ok

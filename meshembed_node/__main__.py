@@ -236,6 +236,15 @@ def _start_daemon() -> None:
         exit_after_drain()
         return 0
 
+    # WIN-OTA-HELPER-SELF-KILL C1: the old daemon has exited, so pip's stash of the old llama_cpp is unlocked. This runs
+    # before the worker (and so llama_cpp) is imported. Windows only: the stash exists because Windows locks the DLLs of a
+    # running daemon. On Linux/macOS pip keeps its "~" stash as its rollback copy during an install, so a sweep there
+    # could break a failed install. On Windows the parent sweeps before the restricted relaunch; the child sweeps again
+    # (idempotent), and a child without the rights only logs a warning.
+    if os.name == "nt":
+        from .runtime_stash import sweep_runtime_stash
+        sweep_runtime_stash()
+
     # W4 (0.3.87): on Windows, when this process's own token holds Administrators ENABLED (or High integrity), relaunch as a child under a restricted
     # copy of that token and supervise it (docs/DESIGN_W4_RESTRICTED_TOKEN_RELAUNCH). Every other case returns None and runs in-process as before.
     from . import restricted_relaunch as _relaunch

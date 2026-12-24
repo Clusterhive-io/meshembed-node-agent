@@ -20,7 +20,7 @@ import psutil
 import requests
 
 from .config import Config
-from .encoder import Encoder, GPU_MODEL, vram_free_mb, configured_precision
+from .encoder import Encoder, GPU_MODEL, embed_room_ok, room_check_on, vram_free_mb, configured_precision
 
 log = logging.getLogger(__name__)
 
@@ -779,6 +779,13 @@ def _resolve_cf_loc() -> Optional[str]:
     except Exception:
         pass
     return None
+
+
+def load_ms_for_report(is_llm: bool, generation_load_ms: Optional[int]) -> Optional[int]:
+    """load_ms is reported for GENERATION only (auditor-3 00:53:24Z). The backend counts a result whose load is over 95 % of
+    its time as a machine in trouble (store.py:4397); an embedding that reloads after an idle release would show that on a
+    healthy node. The embedding's load is still in the node's log."""
+    return generation_load_ms if is_llm else None
 
 
 def _report(cfg: Config, assignment: Dict[str, Any], embeddings: list,
@@ -2158,6 +2165,12 @@ def _worker_loop(cfg: Config, encoder: Encoder, idx: int = 0,
             node_limits = resp.get("resource_limits") or {}
             limits_known = True
 
+        # B2 (2026-12-23): give an idle embedding model's memory back; never waits (a busy encoder is skipped).
+        if is_primary:
+            try:
+                encoder.release_idle()
+            except Exception as exc:
+                log.warning("embedding idle release failed: %s", type(exc).__name__)
         # M2 #5a: signed split plans naming this node -> verified, then handed to the ROOT
         # launcher (the daemon itself starts nothing). Off unless MESHEMBED_ENABLE_SPLIT=1.
         if is_primary and ("split_observed_ip" in resp or resp.get("split_revoked")):
@@ -2180,7 +2193,9 @@ def _worker_loop(cfg: Config, encoder: Encoder, idx: int = 0,
         if is_primary and resp.get("split_plans") and not _split_gate:
             try:
                 from . import split_handoff
-                split_handoff.handoff(resp.get("split_plans"), cfg.node_id)
+                # B4d: the models are released directly before the request is written, for a split plan only
+                split_handoff.handoff(resp.get("split_plans"), cfg.node_id,
+                                      before_request=lambda _body: encoder.release_for_split(wait_s=10.0))
             except Exception as exc:
                 log.warning("split handoff failed: %s", exc)
         # CANARY-HOLD (b): drop the batch copy the backend names, between items only (unload_for_split never waits)
@@ -2544,6 +2559,11 @@ def _worker_loop(cfg: Config, encoder: Encoder, idx: int = 0,
         from .runtime_anomalies import record_encode_duration
         if error is None and gpu_seconds > 0:
             record_encode_duration(gpu_seconds)
+        if not is_llm:
+            # the embedding load stays in the node's own log (auditor-3 00:53:24Z); it is NOT reported as load_ms
+            from .encoder import last_encode_load_seconds
+            log.info("embed.load_seconds=%.3f", last_encode_load_seconds())
+        load_ms = load_ms_for_report(is_llm, load_ms)
         ok = _report(
             cfg, assignment, embeddings, gpu_seconds, duration_ms, error,
             model_sha_used=model_sha_used or None,
@@ -2643,6 +2663,9 @@ def run(cfg: Config) -> None:
     # registration for minutes — nodes looked offline on first boot and the
     # installer-fleet poll assertion timed out.)
     encoder = Encoder(cfg.model, preload=False)
+    encoder.set_room_check(embed_room_ok)              # B1: room is memory: available, reserve, split headroom, need
+    if not room_check_on():
+        log.warning("encoder.room_check off: embedding models are offered and loaded with no memory check (MESHEMBED_EMBED_ROOM_CHECK=0)")
     threading.Thread(
         target=encoder.ensure_default_loaded,
         name="meshembed-model-preload",

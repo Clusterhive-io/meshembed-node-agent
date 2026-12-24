@@ -417,12 +417,24 @@ def run_once(post: Callable[[str, dict], dict], my_node_id: str, *,
     return stored
 
 
+def _overlay_fetch(post: Callable[[str, dict], dict], my_node_id: str) -> dict:
+    """PROBE-ROUTE-INTENT (card r5 B): the fetch says it wants only the overlay plan. An older backend's request model forbids the extra
+    key and answers 422; then ask once more in the old form, so a backend rollback after a node release leaves the standing tunnel's
+    renewal in place. Any other error propagates."""
+    try:
+        return post("/node_probe_plan", {"node_id": my_node_id, "want": "overlay"}) or {}
+    except Exception as exc:
+        if getattr(getattr(exc, "response", None), "status_code", None) != 422:
+            raise
+    return post("/node_probe_plan", {"node_id": my_node_id}) or {}
+
+
 def overlay_cycle(post: Callable[[str, dict], dict], my_node_id: str, *, hand=None) -> Optional[str]:
     """WG-ALWAYS P2: ask the backend (the same /node_probe_plan route, key overlay_plan) for this node's standing-overlay plan and hand it to
     the root launcher (once per plan id).
     A failure here never disturbs the probe loop."""
     try:
-        env = (post("/node_probe_plan", {"node_id": my_node_id}) or {}).get("overlay_plan")
+        env = _overlay_fetch(post, my_node_id).get("overlay_plan")
         if not env:
             return None
         if hand is None:

@@ -356,6 +356,19 @@ def stage_running(plan_id: str, *, state_dir: Optional[Path] = None) -> bool:
             and last.get("code") == "stage_started")
 
 
+def split_running(*, state_dir: Optional[Path] = None, now: Optional[float] = None) -> bool:
+    """B1 (2026-12-23): is a split plan (a stage or a coordinator) running on this node now? The launcher's applied.json
+    names the plan it runs. Only the split kinds count (primary, twin, serve): the standing overlay, the probe and the
+    lanprobe are not splits and load no model. A live record WITHOUT a kind is a plan the launcher of 0.3.92 applied (it
+    wrote no kind): it counts until it expires, which is at most an hour for a probe, the safe side while a split may run."""
+    import time as _time
+    sd = state_dir or STATE_DIR
+    a = _root_record(sd, "applied.json")
+    t = _time.time() if now is None else now
+    live = bool(a.get("plan_id")) and int(a.get("expires_at") or 0) > t
+    return live and a.get("kind") in (None, "primary", "twin", "serve")
+
+
 def probe_overlay_alive(plan_id: str, *, state_dir: Optional[Path] = None) -> bool:
     """T89-3 (P-1): is the overlay of THIS probe plan still up? True only when ALL hold: meshdi0 exists (an unprivileged lookup; the daemon
     shares the host's network namespace), the launcher's applied.json still names the plan (the launcher clears it in _teardown_plan), and
@@ -562,8 +575,10 @@ def hand_overlay(env: Any, my_node_id: str, *, path: Optional[Path] = None, stat
 
 def handoff(envelopes: Optional[List[Dict[str, Any]]], my_node_id: str, *,
             path: Optional[Path] = None, nonces: Optional[V.NonceStore] = None,
-            trusted=None, now: Optional[float] = None) -> Optional[str]:
-    """Queue at most one new plan for the launcher. Returns its plan_id, or None."""
+            trusted=None, now: Optional[float] = None, before_request=None) -> Optional[str]:
+    """Queue at most one new plan for the launcher. Returns its plan_id, or None.
+    before_request(body), when given, runs for a verified SPLIT plan (serve, primary, twin) directly before the request
+    file is written: the launcher reads that file at once and sizes its stage from the memory that is free then (B)."""
     if not envelopes or not enabled():
         return None
     path = path or request_path()
@@ -597,6 +612,11 @@ def handoff(envelopes: Optional[List[Dict[str, Any]]], my_node_id: str, *,
             _HANDLED[pid] = f"refused:{e}"
             log.warning("split: plan %s refused by the daemon (%s)", pid, e)
             continue
+        if before_request is not None and body.get("kind") in ("serve", "primary", "twin"):
+            try:
+                before_request(body)                      # B: the models are released BEFORE the launcher reads the request
+            except Exception as exc:
+                log.warning("split: before-request hook failed (%s); the plan goes on", type(exc).__name__)
         if not _write_request(path, env):
             return None                                   # retry next poll (not marked handled)
         _HANDLED[pid] = "queued"

@@ -81,10 +81,6 @@ class Refused(Exception):
 
 
 # --- SPLIT-SERVE head 4-node (docs/DESIGN_SPLIT_SERVE_2026-11-02.md; auditor 19:38:48Z K4-1..K4-3) ----------------
-# SD-6a: the two strings that mark a libggml-rpc whose cache READ path re-hashes every hit (our CVE-fix tree). A set
-# without them (cf8716f7) is never given --cache.
-_REHASH_MARKERS = (b"sha256t-%016", b"does not match its key")
-STAGE_CACHE_USER = "mesh-di-stage"
 
 
 def own_runtime_set(srv: Path = SRV) -> Optional[str]:
@@ -97,33 +93,6 @@ def own_runtime_set(srv: Path = SRV) -> Optional[str]:
         return hashlib.sha256(man.read_bytes()).hexdigest()
     except OSError:
         return None
-
-
-def rehash_cache_supported(srv: Path = SRV) -> bool:
-    """K4-3 (ii): this set's libggml-rpc carries the re-hashing cache read path: EVERY real libggml-rpc.so* file in the
-    set's bin has both markers, and there is at least one (auditor 19:42:29Z: never "any one of several")."""
-    real = []
-    for lib in sorted((srv / "bin").glob("libggml-rpc.so*")):
-        try:
-            if lib.is_symlink() or not lib.is_file():
-                continue
-            real.append(lib.read_bytes())
-        except OSError:
-            return False                                   # an unreadable library: no cache (fail closed)
-    return bool(real) and all(all(m in data for m in _REHASH_MARKERS) for data in real)
-
-
-def stage_cache_dir_ok(root: Optional[Path] = None, uid_of=None) -> bool:
-    """K4-3 (iii) / SD-6: the cache dir is a real directory (no symlink) owned by the stage user, mode 0700 (so neither
-    meshembed nor the owner's account can write it)."""
-    p = root or STAGE_CACHE_ROOT
-    uid_of = uid_of or (lambda name: pwd.getpwnam(name).pw_uid)
-    try:
-        st = os.lstat(p)
-        want = uid_of(STAGE_CACHE_USER)
-    except (OSError, KeyError):
-        return False
-    return stat.S_ISDIR(st.st_mode) and not stat.S_ISLNK(st.st_mode) and st.st_uid == want and (st.st_mode & 0o777) == 0o700
 
 
 def stage_memory_max_mb(signed_mb: int, mem: Dict[str, int]) -> int:
@@ -331,17 +300,17 @@ def apply(params: Dict[str, Any], now: float, *, etc: Path = ETC, units: Path = 
     if params["role"] == "stage":
         coord = str(params.get("coordinator") or "")
         owner = {"coordinator": coord, "model_sha": params.get("model_sha")}
-        if _cache_record(state or STATE_DIR) != owner:     # SD-6: a coordinator OR model change purges
+        # A (auditor-3 21:15:02Z): a serve stage never keeps a cache, so a copy left by an earlier start is purged at EVERY
+        # serve start; the SD-6 rule (a coordinator OR model change purges) still holds for the rest.
+        if serve or _cache_record(state or STATE_DIR) != owner:
             purge_stage_cache(cache_root)
         _result(state or STATE_DIR, "stage-cache-coordinator.json", owner)                   # only after the purge
-        # K4-3: the cache flag is ON only for a serve plan whose SIGNED set equals this host's verified set (checked in
-        # derive), on a set whose libggml-rpc re-hashes hits, with a safe cache dir. Any miss = no cache, never a refusal.
-        cache = (serve and params.get("runtime_set") is not None and params.get("runtime_set") == own_runtime_set(srv)
-                 and rehash_cache_supported(srv) and stage_cache_dir_ok(cache_root, uid_of))
+        # A (auditor-3 21:15:02Z): no weight cache, for a serve stage or a batch plan. The unit's MemoryMax is at most the
+        # signed share, and the cached copy counts inside that same limit, so share and copy never fit together.
         gid = gid_of("mesh-di-stage")
         _write(etc / "stage.env", f"STAGE_BIND={params['own_ip']}\nRPC_PORT={RPC_PORT}\n"
                "CACHE_DIR=/var/lib/mesh-di-stage\n"
-               f"STAGE_CACHE_FLAG={'--cache' if cache else ''}\n", 0o640, gid)
+               "STAGE_CACHE_FLAG=\n", 0o640, gid)
         systemctl("daemon-reload")
         systemctl("restart", f"{STAGE_UNIT}.service")
         return "stage_started"
@@ -1076,7 +1045,10 @@ def run_once(request: Path, owner: str, *, state: Path = STATE_DIR, now: Optiona
         except _real_ovl.Refused as e:
             raise Refused(str(e))
         ovl.firewall(cfg["peers"], listener=cfg["listener"], udp_sources=src)
-        _result(state, "applied.json", {"plan_id": body["plan_id"], "expires_at": int(body["expires_at"]),
+        # the kind is written (B1 fix, auditor-3 23:42:12Z): split_running() reads it. Its other readers compare it only
+        # with "overlay", and this record never is one, so their answers do not change.
+        _result(state, "applied.json", {"plan_id": body["plan_id"], "kind": body["kind"],
+                                        "expires_at": int(body["expires_at"]),
                                         **({"udp_reason": udp_reason} if udp_reason else {})})
         if body["kind"] == "probe":                     # a probe needs only the overlay (the daemon measures)
             _result(state, "last-result.json", {"plan_id": body["plan_id"], "role": "probe", "result": "ok",

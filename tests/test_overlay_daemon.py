@@ -123,7 +123,7 @@ def test_the_daemon_cycle_asks_the_backend_and_hands_the_plan(d, monkeypatch):
         return {"plan": None, "overlay_plan": env}
     handed = []
     assert P.overlay_cycle(post, "me", hand=lambda e, nid: handed.append((e, nid)) or e["plan"]["plan_id"]) == env["plan"]["plan_id"]
-    assert asked == [("/node_probe_plan", {"node_id": "me"})] and handed == [(env, "me")]
+    assert asked == [("/node_probe_plan", {"node_id": "me", "want": "overlay"})] and handed == [(env, "me")]   # PROBE-ROUTE-INTENT: the fetch says what it wants
     assert P.overlay_cycle(lambda p, b: {"plan": None}, "me") is None and P.overlay_cycle(lambda p, b: {"plan": _overlay_env()}, "me", hand=lambda e, n: "x") is None   # a probe plan is not an overlay plan
     assert P.overlay_cycle(lambda p, b: (_ for _ in ()).throw(RuntimeError("404")), "me") is None      # a backend without it: quiet
 
@@ -145,3 +145,39 @@ def test_the_daemon_forwards_only_a_well_formed_overlay_block(tmp_path, monkeypa
                 {**good, "expires_at": "x"}, {"state": "up"}, "up", None):
         (tmp_path / "ready.json").write_text(json.dumps({"ready": True, "code": "ok", "overlay": bad}))
         assert "overlay" not in H.ready(tmp_path), bad
+
+
+def test_a_422_to_the_new_field_asks_once_more_in_the_old_form():
+    """PROBE-ROUTE-INTENT: an older backend answers 422 to the extra key; the overlay plan is still asked for, once, in the old form."""
+    env = _overlay_env()
+
+    class _Resp:
+        status_code = 422
+
+    class _Http422(Exception):
+        def __init__(self):
+            super().__init__("422")
+            self.response = _Resp()
+
+    calls = []
+
+    def post(path, body):
+        calls.append(body)
+        if "want" in body:
+            raise _Http422()
+        return {"plan": None, "overlay_plan": env}
+    handed = []
+    assert P.overlay_cycle(post, "me", hand=lambda e, n: handed.append(n) or "x") == "x"
+    assert calls == [{"node_id": "me", "want": "overlay"}, {"node_id": "me"}] and handed == ["me"]
+
+
+def test_another_error_is_not_retried_and_the_cycle_stays_quiet():
+    calls = []
+
+    def post(path, body):
+        calls.append(body)
+        err = Exception("500")
+        err.response = type("R", (), {"status_code": 500})()
+        raise err
+    assert P.overlay_cycle(post, "me") is None
+    assert calls == [{"node_id": "me", "want": "overlay"}]

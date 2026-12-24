@@ -300,7 +300,7 @@ def test_p2_t1_after_a_split_plan_ends_the_standing_table_is_back_to_no_rpc_acce
     assert ov.fw[-1]["rpc"] is False
     box["put"](_env())                                                        # a split plan arrives and takes meshdi0
     assert box["run"](overlay=ov, now=NOW + 5) == "stage_started"
-    assert ov.fw[-1]["rpc"] is True and "kind" not in _applied(box)           # during the split the RPC accept exists, as designed
+    assert ov.fw[-1]["rpc"] is True and _applied(box).get("kind") != "overlay"   # during the split the RPC accept exists; the record is a split, not the overlay
     split_pid = _applied(box)["plan_id"]
     rv = box["tmp"] / "split-revoke"
     rv.write_text(json.dumps({"plan_id": split_pid}))

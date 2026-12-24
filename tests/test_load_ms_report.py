@@ -108,3 +108,18 @@ def test_report_omits_load_ms_when_not_measured(monkeypatch):
     worker, captured = _patch_post(monkeypatch)
     worker._report(_cfg(), BASE, [[0.1]], 0.1, 1000, None)
     assert "load_ms" not in captured["payload"]
+
+
+@pytest.mark.unit
+def test_an_embedding_report_never_carries_load_ms():
+    """auditor-3 00:53:24Z: the backend reads load_ms over 95 % of the time as trouble; an embedding is not reported with it."""
+    from meshembed_node import worker
+    assert worker.load_ms_for_report(False, 4000) is None
+    assert worker.load_ms_for_report(False, None) is None
+
+
+@pytest.mark.unit
+def test_a_generation_report_keeps_its_load_ms():
+    from meshembed_node import worker
+    assert worker.load_ms_for_report(True, 950) == 950
+    assert worker.load_ms_for_report(True, None) is None
