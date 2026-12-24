@@ -265,7 +265,28 @@ def _hardware_info() -> Dict[str, Any]:
     # non-dict serve status can never make _hardware_info raise (every poll would fail: the v0.3.79 class)
     if isinstance(hw.get("serve"), dict):
         hw["serve"] = dict(hw["serve"], unload=1)
+    # SELF-REPORT (C): the node describes itself (swap setting, CPU flags, libc, link, cards). Read in the background by
+    # the cache; this call never waits for a read, and a failure leaves the inventory as it was.
+    try:
+        sr = _self_report_block()
+        if sr:
+            hw["self_report"] = sr
+    except Exception as exc:
+        log.debug("self-report omitted: %s", type(exc).__name__)
     return hw
+
+
+_SELF_REPORT_CACHE = None
+
+
+def _self_report_block() -> Dict[str, Any]:
+    """Returns the last self-report at once ({} until the first background read completes)."""
+    global _SELF_REPORT_CACHE
+    from . import self_report
+    import platform as _platform
+    if _SELF_REPORT_CACHE is None:
+        _SELF_REPORT_CACHE = self_report.SelfReportCache(_platform.system())
+    return _SELF_REPORT_CACHE.get()
 
 
 UNLOAD_MODELS_MAX = 8
@@ -782,9 +803,7 @@ def _resolve_cf_loc() -> Optional[str]:
 
 
 def load_ms_for_report(is_llm: bool, generation_load_ms: Optional[int]) -> Optional[int]:
-    """load_ms is reported for GENERATION only (auditor-3 00:53:24Z). The backend counts a result whose load is over 95 % of
-    its time as a machine in trouble (store.py:4397); an embedding that reloads after an idle release would show that on a
-    healthy node. The embedding's load is still in the node's log."""
+    """load_ms is reported for generation results only. An embedding result carries none; its load stays in the node's log."""
     return generation_load_ms if is_llm else None
 
 

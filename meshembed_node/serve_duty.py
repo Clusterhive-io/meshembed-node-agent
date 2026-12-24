@@ -53,6 +53,37 @@ RENEW_FIELDS = ("node_id", "model_sha", "draft_sha", "ctx", "slots")   # as serv
 STAGED_NAME = re.compile(r"^[0-9a-f]{64}\.gguf$")
 STAGE_IDLE_PRUNE_S = 3600     # P1: with no plan and no unit, a staged file untouched this long (and not wanted) is removed
 STAGE_REASON_DISK = "model_not_staged_disk"   # the closed staging reason when G1 refuses (class only, no numbers)
+LAUNCH_RESULT = RUNNING.parent / "result.json"   # the launcher's last run: {"result", "at", "plan_id"} (REFUSE-REPORT)
+# REFUSE-REPORT: the launcher's refusal word -> the reason the backend gets (closed list, class only)
+REFUSAL_REASONS: Dict[str, str] = {
+    "limits_reconcile_failed": "limits_failed", "model_disk_floor": "disk_floor",
+    "model_not_staged": "model_missing", "model_sha_mismatch": "model_sha",
+    "model_staging_not_regular_or_not_owned": "model_file", "split_serve_active": "split_active",
+}
+# REFUSE-REPORT: these are never reported as a refusal of the plan (the duty keeps saying unit_not_answering)
+NOT_REFUSALS = ("start_rate_limited", "node_paused", "plan_expires_too_soon")
+
+
+def refusal_of(res: Any, plan_id: str) -> Optional[Tuple[str, Any]]:
+    """(reason, the launcher's "at") when the launcher's last run refused THIS plan; None otherwise. Anything that
+    ends a start and is not listed above is "other"."""
+    if not isinstance(res, dict) or res.get("plan_id") != plan_id:
+        return None
+    code = res.get("result")
+    if not isinstance(code, str) or not code or code.startswith(("started:", "stopped:")):
+        return None
+    word = code[len("refused:"):] if code.startswith("refused:") else code
+    at = res.get("at")
+    if word in NOT_REFUSALS or word.startswith("renewal_") or not isinstance(at, int):
+        return None
+    return "refused:" + REFUSAL_REASONS.get(word, "other"), at
+
+
+def _launch_result() -> Any:
+    try:
+        return json.loads(LAUNCH_RESULT.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
 STAGE_REFUSED: Dict[str, str] = {}            # sha -> "disk" when the last stage attempt was refused by G1
 STAGE_PRUNE_EVERY_S = 30      # the staging prune is looked at this often (called from tick(), the duty's own loop thread; never from on_get_job, the daemon's poll path)
 
@@ -503,10 +534,18 @@ class ServeDuty:
         elif running is not None and running != pid:
             out["reason"] = "unit_plan_mismatch"            # F-3b (R3): the launcher runs ANOTHER plan
         elif running is None or not self.health():
-            out["reason"] = "unit_not_answering"            # not started yet, or loading
+            # REFUSE-REPORT: a launcher refusal of THIS plan, at the first refusal, in place of "not answering"
+            refused = self._refused_reason(pid) if running is None else None
+            out["reason"] = refused or "unit_not_answering"  # not started yet, or loading
         else:
             out["ready"], out["reason"] = True, "ok"        # ready = our plan, started by the launcher, answering
         return out
+
+    # --- REFUSE-REPORT: the launcher's refusal of our plan, reported at the FIRST refusal (no second start: the plan's
+    # nonce is taken at the launcher's verification, so a repeat start of the same plan is refused as replayed)
+    def _refused_reason(self, pid: str) -> Optional[str]:
+        got = refusal_of(_launch_result(), pid)
+        return got[0] if got else None
 
     # --- a serve split plan (the daemon-side head) ---------------------------------------------------------------------
     def _split(self) -> Optional[Dict[str, Any]]:

@@ -72,6 +72,14 @@ LIMITS_RECONCILE_UNIT = "meshembed-limits-reconcile"
 LIMITS_RESULT = Path("/var/lib/meshembed-limits-apply/result.json")
 LIMITS_START_TIMEOUT_S = 180  # IOB-1b: above the reconcile unit's TimeoutStartSec=120, so a slow pass is not a crash
 LIMITS_OK = ("applied", "no_request", "parked:loosen_rate_limited", "not_installed")
+LIMITS_RETRY_S = 10           # LIMITS-RETRY: the wait before the one more reconcile of a start
+
+
+def _limits_reconcile_once(limits_reconcile: Callable[[], str]) -> str:
+    try:
+        return limits_reconcile()
+    except (subprocess.SubprocessError, OSError):
+        return "start_failed"
 _REASON = re.compile(r"^[a-z_:]{1,40}$")
 
 
@@ -535,10 +543,12 @@ def run_once(request: Path, owner: str, *, state: Path = STATE_DIR, now: Optiona
             if limits_reconcile is None:
                 limits_reconcile = lambda: limits_reconcile_via_unit(unit, d / "20-owner.conf", owner_text,  # noqa: E731
                                                                      units=units)
-            try:
-                rec = limits_reconcile()
-            except (subprocess.SubprocessError, OSError):
-                rec = "start_failed"
+            rec = _limits_reconcile_once(limits_reconcile)
+            if rec not in LIMITS_OK:
+                # LIMITS-RETRY (auditor-3 15:54:29Z): the one refusal that can heal by itself is asked once more after
+                # LIMITS_RETRY_S. Nothing else is retried: the plan's nonce was taken above, and a repeat is not a start.
+                time.sleep(LIMITS_RETRY_S)
+                rec = _limits_reconcile_once(limits_reconcile)
             if rec not in LIMITS_OK:
                 raise Refused("limits_reconcile_failed")
             systemctl("stop", f"{other}.service")             # never both: one socket, one server
@@ -568,8 +578,23 @@ def run_once(request: Path, owner: str, *, state: Path = STATE_DIR, now: Optiona
             os.unlink(state / "pending.json")               # any newer request handled supersedes a parked START
         except FileNotFoundError:
             pass
-    _write(state / "result.json", json.dumps({"result": code, "at": int(now)}, sort_keys=True), 0o644)
+    # REFUSE-REPORT (orchestrator 15:36Z, auditor-3 15:26:13Z): the duty matches a refusal to ITS plan by this id; the
+    # id is read from the request only as a label (the launcher verifies the plan itself before any start)
+    doc: Dict[str, Any] = {"result": code, "at": int(now)}
+    pid = _request_plan_id(req)
+    if pid:
+        doc["plan_id"] = pid
+    _write(state / "result.json", json.dumps(doc, sort_keys=True), 0o644)
     return code
+
+
+def _request_plan_id(req: Any) -> Optional[str]:
+    """The label for result.json: only when it has the form the plan verifier itself accepts (SP._ID, whole string).
+    The request file belongs to the service user, so a label of any other form is left out (no id = nothing reported)."""
+    env = req.get("plan") if isinstance(req, dict) else None          # the signed envelope {"plan": body, "sig", "kid"}
+    body = env.get("plan") if isinstance(env, dict) else None
+    pid = body.get("plan_id") if isinstance(body, dict) else None
+    return pid if isinstance(pid, str) and SP._ID.fullmatch(pid) else None
 
 
 # --- F-3 (E3a-1 finding 2026-10-28; auditor design GO 16:26Z with R1-R3, P-1..P-3) ----------------------------------
@@ -712,11 +737,25 @@ def _split_serve_active(units: Path, active: Callable[[str], bool]) -> bool:
 
 
 def _unit_active(unit: str) -> bool:
-    """Running for P-2: active, or still starting (LAUNCH-1: a --no-block start sits in "activating" while its
-    ExecStartPre hashes the model). failed / inactive / deactivating = not running."""
-    r = subprocess.run(["systemctl", "is-active", f"{unit}.service"], env=_ENV, timeout=30, check=False,
-                       capture_output=True, encoding="utf-8")
-    return (r.stdout or "").strip() in ("active", "activating", "reloading")
+    """Running for P-2: active, activating or reloading (LAUNCH-1: a --no-block start sits in "activating" while its
+    ExecStartPre hashes the model), OR a job queued or running for the unit (LAUNCH-RACE: a --no-block start is queued
+    before systemd shows it as activating; an older server may still be ending, "deactivating", while the new start
+    waits). One call: ActiveState and Job together. An answer that cannot be read counts as running: not known is not
+    gone (the record stays)."""
+    try:
+        r = subprocess.run(["systemctl", "show", "-p", "ActiveState", "-p", "Job", f"{unit}.service"], env=_ENV,
+                           timeout=30, check=False, capture_output=True, encoding="utf-8")
+    except (OSError, subprocess.SubprocessError):
+        return True
+    if r.returncode != 0:
+        return True
+    props = dict(ln.split("=", 1) for ln in (r.stdout or "").splitlines() if "=" in ln)
+    state = props.get("ActiveState")
+    if state is None:
+        return True
+    job = props.get("Job", "").strip()
+    queued = job not in ("", "0")
+    return state in ("active", "activating", "reloading") or queued
 
 
 def run(request: Path, owner: str, *, state: Path = STATE_DIR, max_rounds: int = MAX_ROUNDS,
@@ -737,9 +776,13 @@ def run(request: Path, owner: str, *, state: Path = STATE_DIR, max_rounds: int =
             break                                            # parked again; the timer retries after the 60 s
     # P-2: running.json records what the launcher did, not the unit's later fate (RuntimeMaxSec, BindsTo). A plan
     # whose unit is no longer active is cleared here; only a read (is-active) unless it changes something.
+    # LAUNCH-RACE: no age rule. A queued or stopping job counts as running (_unit_active), so a record is cleared only
+    # when systemd says the unit is neither running, starting, reloading nor has a job queued.
     rec = _read_json(state / "running.json")
-    if rec.get("plan_id") and rec.get("unit") in (UNIT, UNIT_NODRAFT) and not unit_active(rec["unit"]):
-        _set_running(state, None, None, time.time() if now is None else now)
+    t_now = time.time() if now is None else now
+    if (rec.get("plan_id") and rec.get("unit") in (UNIT, UNIT_NODRAFT)
+            and not unit_active(rec["unit"])):
+        _set_running(state, None, None, t_now)
     # SERVE-DISK-1 D-1: the prune runs ONLY here (one oneshot instance at a time), after the requests are handled
     maybe_prune(state, kw.get("models", MODELS), time.time() if now is None else now, kw.get("units", UNITS), unit_active)
     return last

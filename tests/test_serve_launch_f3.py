@@ -170,9 +170,10 @@ def test_launch1_an_activating_unit_counts_as_running(host, monkeypatch):
 
     def fake(cmd, **kw):
         seen.append(cmd)
-        return subprocess.CompletedProcess(cmd, 3, stdout="activating\n", stderr="")
+        # the unit state is read with `systemctl show -p ActiveState -p Job` (SERVE-START-RECORD-RACE, 2418bdd0)
+        return subprocess.CompletedProcess(cmd, 0, stdout="ActiveState=activating\nJob=\n", stderr="")
     monkeypatch.setattr(SL.subprocess, "run", fake)
     assert SL._unit_active("meshembed-serve-nodraft") is True
-    monkeypatch.setattr(SL.subprocess, "run", lambda cmd, **kw: subprocess.CompletedProcess(cmd, 3, stdout="failed\n"))
+    monkeypatch.setattr(SL.subprocess, "run", lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, stdout="ActiveState=failed\nJob=\n", stderr=""))
     assert SL._unit_active("meshembed-serve-nodraft") is False
     assert seen and "--quiet" not in seen[0]

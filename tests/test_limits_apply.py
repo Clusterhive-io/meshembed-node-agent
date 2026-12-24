@@ -484,7 +484,8 @@ def test_iob1a_a_joined_pass_that_read_the_old_drop_in_starts_once_more(tmp_path
     assert len(seen) == 2
 
 
-def test_iob1a_two_unbound_passes_refuse_the_start(host):
+def test_iob1a_two_unbound_passes_refuse_the_start(host, monkeypatch):
+    monkeypatch.setattr(_sl().time, "sleep", lambda s: None)     # the LIMITS-RETRY wait (10 s) is not waited here
     t = host["tmp"]
     _installed(t / "units")
     res, starts = t / "limits-result.json", []
@@ -496,7 +497,8 @@ def test_iob1a_two_unbound_passes_refuse_the_start(host):
         return _sl().limits_reconcile_via_unit("meshembed-serve-nodraft",
                                                t / "units" / "meshembed-serve-nodraft.service.d" / "20-owner.conf",
                                                "whatever", units=t / "units", result=res, start=start)
-    assert _serve(host, rec) == "refused:limits_reconcile_failed" and len(starts) == 2
+    # two passes per reconcile; the launcher reconciles twice before it refuses (LIMITS-RETRY): 4 applier starts
+    assert _serve(host, rec) == "refused:limits_reconcile_failed" and len(starts) == 4
     assert not any(c[0] == "restart" for c in host["calls"])
 
 
@@ -625,7 +627,7 @@ def test_the_applier_installs_on_linux_root_installs_by_default_and_can_be_skipp
 def test_the_applier_units_are_hardened_with_a_fixed_argv_and_write_only_their_paths():
     b = _limits_block()
     unit = b[b.index('meshembed-limits-$mode.service" << UNIT'):b.index("meshembed-limits-apply.path << UNIT")]
-    assert [ln for ln in unit.splitlines() if ln.startswith("ExecStart")] == [
+    assert [ln for ln in unit.splitlines() if ln.startswith("ExecStart=")] == [     # not ExecStartPre (LIMITS-DIR-MISSING)
         "ExecStart=$v/bin/python -I -m meshembed_node.limits_apply --request $h/.meshembed/limits-request --owner $u$extra"]
     assert 'for mode in apply reconcile; do' in b and 'if [ "$mode" = reconcile ]; then extra=" --reconcile"; fi' in b
     for line in ("User=root", "NoNewPrivileges=yes", "ProtectSystem=strict", "ProtectHome=yes", "PrivateTmp=yes",

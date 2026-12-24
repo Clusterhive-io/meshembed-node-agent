@@ -340,7 +340,7 @@ def test_serve_dropin_binds_to_the_daemon_and_refuses_while_paused():
 def test_serve_launcher_unit_is_hardened_with_a_fixed_argv():
     b = _serve_block()
     unit = b[b.index("meshembed-serve-launch.service << UNIT"):b.index("meshembed-serve-launch.path << UNIT")]
-    exec_lines = [ln for ln in unit.splitlines() if ln.startswith("ExecStart")]
+    exec_lines = [ln for ln in unit.splitlines() if ln.startswith("ExecStart=")]     # not ExecStartPre (LIMITS-DIR-MISSING)
     assert exec_lines == ["ExecStart=$v/bin/python -I -m meshembed_node.serve_launch --request "
                           "$h/.meshembed/serve-request --owner $u"]
     for line in ("StartLimitIntervalSec=300", "StartLimitBurst=30", "User=root", "NoNewPrivileges=yes",

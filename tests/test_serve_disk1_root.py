@@ -63,6 +63,7 @@ def test_g2_a_present_copy_is_reused_with_no_free_space_read_and_no_installed_ca
     data = b"z" * 4096
     sha = _sha(data)
     (host["tmp"] / "models" / f"{sha}.gguf").write_bytes(data)
+    os.chmod(host["tmp"] / "models" / f"{sha}.gguf", 0o644)   # explicit mode: the owner check needs no group or other write bit, whatever the umask
     seen = []
 
     def boom(m):
@@ -102,6 +103,7 @@ def test_a_start_records_a_copy_it_placed_and_a_reused_copy_never_enters_the_rec
     msha = _stage(host, m)
     dsha = _sha(d)
     (host["tmp"] / "models" / f"{dsha}.gguf").write_bytes(d)           # hand-placed earlier: NOT in placed.json
+    os.chmod(host["tmp"] / "models" / f"{dsha}.gguf", 0o644)           # explicit mode, whatever the umask
     _, trust = _key()
     t = host["tmp"]
     code = SL.run_once(_request(host, {"action": "start", "plan": _plan(model_sha=msha, draft_sha=dsha)}), "meshembed",

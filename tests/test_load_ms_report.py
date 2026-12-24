@@ -112,7 +112,7 @@ def test_report_omits_load_ms_when_not_measured(monkeypatch):
 
 @pytest.mark.unit
 def test_an_embedding_report_never_carries_load_ms():
-    """auditor-3 00:53:24Z: the backend reads load_ms over 95 % of the time as trouble; an embedding is not reported with it."""
+    """An embedding result carries no load_ms."""
     from meshembed_node import worker
     assert worker.load_ms_for_report(False, 4000) is None
     assert worker.load_ms_for_report(False, None) is None

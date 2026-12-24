@@ -592,7 +592,7 @@ fi
 # OTA passes MESHEMBED_RELEASE_TAG explicitly (see worker._perform_self_update),
 # because a stale literal here silently broke every self-update: the post-install
 # guard below compared the freshly-installed version against THIS value.
-RELEASE_TAG="${MESHEMBED_RELEASE_TAG:-v0.3.93}"
+RELEASE_TAG="${MESHEMBED_RELEASE_TAG:-v0.3.94}"
 REPO="Clusterhive-io/meshembed-node-agent"
 PACKAGE_URL="${MESHEMBED_PACKAGE_URL:-https://github.com/${REPO}/archive/refs/tags/${RELEASE_TAG}.tar.gz}"
 
@@ -1491,6 +1491,9 @@ Type=oneshot
 User=root
 Environment=PATH=/usr/sbin:/usr/bin:/sbin:/bin
 Environment=LANG=C.UTF-8
+# systemd makes these folders itself, before the launcher starts (LIMITS-DIR-MISSING, systemd's own options)
+StateDirectory=meshembed-serve-launch
+ConfigurationDirectory=systemd/system/meshembed-serve.service.d systemd/system/meshembed-serve-nodraft.service.d
 ExecStart=$v/bin/python -I -m meshembed_node.serve_launch --request $h/.meshembed/serve-request --owner $u
 TimeoutStartSec=900
 PrivateTmp=yes
@@ -1639,6 +1642,9 @@ LimitCORE=0
 User=root
 Environment=PATH=/usr/sbin:/usr/bin:/sbin:/bin
 Environment=LANG=C.UTF-8
+# systemd makes these folders itself, before the applier starts (LIMITS-DIR-MISSING, systemd's own options)
+StateDirectory=meshembed-limits-apply
+ConfigurationDirectory=systemd/system/meshembed-node.service.d systemd/system/meshembed-serve.service.d systemd/system/meshembed-serve-nodraft.service.d
 ExecStart=$v/bin/python -I -m meshembed_node.limits_apply --request $h/.meshembed/limits-request --owner $u$extra
 TimeoutStartSec=120
 PrivateTmp=yes

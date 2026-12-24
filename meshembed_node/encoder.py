@@ -187,6 +187,12 @@ def _is_cuda_oom(exc: Exception) -> bool:
     )
 
 
+# 0.3.94 idle backoff (design DESIGN_IDLE_BACKOFF_0394 Rev 1): a load within IDLE_QUICK_S after an idle release is a quick
+# return; the wait doubles up to IDLE_CAP_S; a later load resets it to the first wait (MESHEMBED_EMBED_IDLE_TTL_S).
+IDLE_QUICK_S = 1800.0
+IDLE_CAP_S = 3600.0
+
+
 def embed_idle_ttl_s() -> float:
     """B2 (2026-12-23): seconds an unused embedding model stays resident before the node gives its memory back.
     The same 300 s as the generation side (llm.idle_ttl_s); MESHEMBED_EMBED_IDLE_TTL_S overrides it, 0 keeps it resident."""
@@ -519,6 +525,9 @@ class Encoder:
         # B (2026-12-23): _busy counts encodes in flight; _last_encode_at is when the last one ended (monotonic seconds).
         self._busy = 0
         self._last_encode_at = time.monotonic()
+        # 0.3.94 backoff: the current wait (None = the first wait) and the monotonic time of the last IDLE release
+        self._idle_wait_s = None
+        self._last_idle_release = None
         # B4: one lock per model name while it loads, so two requests for the same model load it once.
         self._load_guards: dict = {}
         # B1: "is there room for the models now?" (a split stage running = no). Default: always room.
@@ -677,10 +686,13 @@ class Encoder:
             o["model_id"] for o in out
             if (o["model_id"] in sizes or o["model_id"] in resident) and o["model_id"] not in offered_ids
         }
-        before = getattr(self, "_room_missing", frozenset())
+        # the change log keeps every sized model without room (as before); the backoff's set keeps only those that would
+        # fit once the loaded models are gone (0.3.94: a model that never fits does not switch the longer wait off)
+        before = getattr(self, "_room_logged", frozenset())
         new = sorted(sized_missing - before)
         back = sorted(n for n in offered_ids if n in before)      # only models still on the list and offered now
-        self._room_missing = frozenset(sized_missing)
+        self._room_logged = frozenset(sized_missing)
+        self._room_missing = frozenset(n for n in sized_missing if self._would_fit(n, readings))
         if new:
             avail, reserve, headroom = readings if readings is not None else (None, None, None)
             per_model = ",".join(
@@ -736,7 +748,9 @@ class Encoder:
                     pass
             if name in getattr(self, "_size_by_model", {}) or name in getattr(self, "_cache", {}):
                 if not self.room(name):
-                    raise RuntimeError(f"embedding_no_room:{name}")
+                    self.release_for_room(own=1, name=name)   # 0.3.94 (b): idle models past the first wait go first; own count 1
+                    if not self.room(name):
+                        raise RuntimeError(f"embedding_no_room:{name}")
             # else: its size cannot be known; the load below goes on, and that load can only verify the same files
 
         t_load = time.perf_counter()
@@ -826,13 +840,14 @@ class Encoder:
         except Exception:
             return False
 
-    def _release_models(self, names: List[str], reason: str, refs: List[Any]) -> List[str]:
+    def _release_models(self, names: List[str], reason: str, refs: List[Any], detail: str = "") -> List[str]:
         """Give the models' memory back: gc, the accelerator release, and the heap trim (B3). The sha stays known.
         Self-check (auditor-3 22:19:41Z): a model still alive after the release is one WARNING with the library version;
         an idle release then stops for the rest of this process (a model is loaded again at the next request as always)."""
         _free_accelerator_memory()
         trimmed = _malloc_trim()
-        log.info("encoder.released reason=%s models=%s heap_trim=%s", reason, ",".join(names), trimmed)
+        log.info("encoder.released reason=%s models=%s heap_trim=%s%s", reason, ",".join(names), trimmed,
+                 (" " + detail) if detail else "")
         alive = [n for n, r in zip(names, refs) if r() is not None]
         if alive:
             log.warning("encoder.release_failed reason=%s models=%s library=%s",
@@ -845,8 +860,23 @@ class Encoder:
         """B2: drop every resident model after `ttl` seconds with no encode and none in flight. Never waits for the
         lock: a busy encoder is skipped and the next poll tries again. Returns True when it released something.
         Off for the rest of the process once a release has failed its self-check (see _release_models)."""
-        ttl = embed_idle_ttl_s() if ttl is None else ttl
-        if ttl <= 0 or self._idle_release_off:
+        base = embed_idle_ttl_s()
+        backoff = ttl is None
+        ttl = self._idle_wait() if backoff else ttl
+        short = None
+        # 0.3.94: a longer wait gives way when memory is unreadable, under the owner's reserve, or a listed model has no room
+        # (read only when a model is loaded and the wait is longer than the first one).
+        if backoff and self._cache and self._idle_wait_s is not None:
+            r = embed_readings()
+            if r is None:
+                short = "unreadable"
+            elif r[0] < r[1]:
+                short = "reserve"
+            elif getattr(self, "_room_missing", frozenset()):
+                short = "room"
+            if short is not None:
+                ttl = base
+        if ttl <= 0 or base <= 0 or self._idle_release_off:
             return False
         t = time.monotonic() if now is None else now
         if not self._lock.acquire(blocking=False):
@@ -860,10 +890,78 @@ class Encoder:
                 _drop_model(entry[0])
             entry = None                                  # no local may keep the last model alive
             self._cache.clear()
+            self._last_idle_release = t                   # inside the lock: a load that follows sees the marker
         finally:
             self._lock.release()
-        self._release_models(names, "idle", refs)
+        detail = f"wait_s={int(ttl)}" + (f" short={short}" if short else "")
+        self._release_models(names, "idle", refs, detail=detail)
         return True
+
+    def _would_fit(self, name: str, readings) -> bool:
+        """0.3.94: a model with no room now counts as missing for the backoff only when it WOULD have room once the loaded
+        models are gone: available + what the loaded models take - reserve - split headroom >= its need. A model that never
+        fits (too large for this machine) does not switch the longer wait off."""
+        if readings is None:
+            return False
+        avail, reserve, headroom = readings
+        size = getattr(self, "_size_by_model", {}).get(name)
+        if not size:
+            return False
+        lock = getattr(self, "_lock", None)
+        if lock is not None:
+            with lock:
+                names = list(self._cache)
+        else:
+            names = list(getattr(self, "_cache", {}))
+        loaded = sum(getattr(self, "_size_by_model", {}).get(n, 0) for n in names)
+        need = size * EMBED_RAM_FACTOR / MIB
+        return avail + loaded * EMBED_RAM_FACTOR / MIB - reserve - headroom >= need
+
+    def release_for_room(self, now: Optional[float] = None, own: int = 0, name: Optional[str] = None) -> bool:
+        """0.3.94 (b): another load finds no room. The idle models past the FIRST wait go first. This is a memory release,
+        not an idle one: its reason is 'room' and it does not start a quick return. Skipped while a request is in flight."""
+        base = embed_idle_ttl_s()
+        if base <= 0 or self._idle_release_off:
+            return False
+        if name is not None and not self._would_fit(name, embed_readings()):
+            return False                                  # freeing the idle models would not make room for this one either
+        t = time.monotonic() if now is None else now
+        if not self._lock.acquire(blocking=False):
+            return False
+        try:
+            if not self._cache or self._busy > own or t - self._last_encode_at <= base:
+                return False
+            names = list(self._cache)
+            refs = [weakref.ref(entry[0]) for entry in self._cache.values()]
+            for entry in self._cache.values():
+                _drop_model(entry[0])
+            entry = None
+            self._cache.clear()
+        finally:
+            self._lock.release()
+        self._release_models(names, "room", refs)
+        return True
+
+    def _idle_wait(self) -> float:
+        """0.3.94: the idle wait in force now. The first wait (MESHEMBED_EMBED_IDLE_TTL_S) unless a quick return has doubled
+        it; a first wait above the cap wins over the cap."""
+        base = embed_idle_ttl_s()
+        return base if self._idle_wait_s is None else self._idle_wait_s
+
+    def _backoff_note_load(self, t: float) -> None:
+        """0.3.94: called at every load. A load within IDLE_QUICK_S after an idle release doubles the wait (up to the cap);
+        a later load resets it. Only an idle release counts: the caller sets _last_idle_release for those alone."""
+        if self._last_idle_release is None:
+            return
+        base = embed_idle_ttl_s()
+        quick = (t - self._last_idle_release) <= IDLE_QUICK_S
+        if quick:
+            cur = self._idle_wait_s if self._idle_wait_s is not None else base
+            self._idle_wait_s = max(base, min(2.0 * cur, IDLE_CAP_S))
+        else:
+            self._idle_wait_s = None
+        self._last_idle_release = None
+        log.info("encoder.idle_wait quick=%s wait_s=%.0f", quick, self._idle_wait_s if self._idle_wait_s is not None else base)
 
     def release_for_split(self, wait_s: float = 10.0) -> List[str]:
         """B1/4d: before the daemon hands a split plan to the launcher, wait (bounded) for encodes in flight, then drop
@@ -980,6 +1078,7 @@ class Encoder:
                 evicted_entry = None
                 _any_evicted = True
                 log.info("encoder.evict_lru model=%s", evicted)
+            self._backoff_note_load(time.monotonic())
             self._cache[name] = (st_instance, sha, time.time())
             # Remember the sha so installed_models() can still report this model
             # after the LRU later evicts it from VRAM.
