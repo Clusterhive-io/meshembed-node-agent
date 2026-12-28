@@ -20,6 +20,7 @@ import psutil
 import requests
 
 from .config import Config
+from .sealed_flag import sealed_mismatch_word
 from .encoder import Encoder, GPU_MODEL, embed_room_ok, room_check_on, vram_free_mb, configured_precision
 
 log = logging.getLogger(__name__)
@@ -347,7 +348,7 @@ def _is_laptop() -> Optional[bool]:
 # worker loop, sent on every heartbeat (design B2 step 2): the backend keeps the
 # latest value only, shows it to the machine's owner, and treats it as a hint.
 GATE_REASONS = ("on_battery", "battery_low", "too_hot", "ram_cap", "owner_active",
-                "idle_unknown", "busy")
+                "idle_unknown", "busy", "owner_memory")          # OWNER-MEM (0.3.95): the owner's programs need memory
 _GATE: Optional[str] = None
 # The node's resource_limits as last returned by a heartbeat. A gated daemon
 # does not poll, so without this it would never learn that the owner turned
@@ -365,6 +366,9 @@ def _gate_reason(limits: Optional[Dict[str, Any]]) -> Optional[str]:
     """None when the daemon may pull work this cycle, else the reason
     (one of GATE_REASONS).
 
+    OWNER-MEM (0.3.95): while the owner's memory act lasts, the reason is owner_memory, checked before every other rule.
+    What is in hand finishes; no new work is pulled.
+
     Two different rules live here and they are not the same thing:
 
     1. THE CEILING (`max_ram_gb`): the owner said we may use at most this much
@@ -379,6 +383,10 @@ def _gate_reason(limits: Optional[Dict[str, Any]]) -> Optional[str]:
        not part of the envelope the owner negotiates, because a flat battery
        is not a resource we are entitled to spend at any cap.
     """
+    from . import owner_memory_duty as _omd
+    if _omd.gated():                             # level 2 only (auditor-3 17:47:44Z): level 1 pulls no gate word
+        return "owner_memory"
+
     from .resources import over_ram_cap, power_block_reason
 
     # Checked FIRST and regardless of `pause_when_busy`: a laptop on battery
@@ -894,7 +902,7 @@ def _report(cfg: Config, assignment: Dict[str, Any], embeddings: list,
     budget_end = None
     if received_at is not None:
         budget_end = received_at + float(assignment.get("timeout_seconds") or 0)
-    for attempt, pause in enumerate(REPORT_RETRY_PAUSES + (None,)):
+    for attempt, pause in enumerate(_report_pauses(budget_end is not None)):
         req_timeout = 60.0
         if budget_end is not None:
             req_timeout = min(req_timeout, budget_end - time.monotonic())
@@ -917,12 +925,15 @@ def _report(cfg: Config, assignment: Dict[str, Any], embeddings: list,
             return True
         except (requests.ConnectionError, requests.Timeout, _RetryableReport) as exc:
             if not retry or pause is None:
-                log.error("report_result failed: %s", exc)
+                log.error("report_result failed: %s (after %d tries)", exc, attempt + 1)
                 return False
             if budget_end is not None and time.monotonic() + pause + 1.0 >= budget_end:
-                log.error("report_result failed: %s (no time left to retry before the item's timeout)", exc)
+                log.error("report_result failed: %s (no time left to retry before the item's timeout; after %d tries)",
+                          exc, attempt + 1)
                 return False
-            log.warning("report_result: %s -- retrying in %.0f s (attempt %d)", exc, pause, attempt + 1)
+            # REPORT-GIVES-UP-EARLY (auditor-3 13:56:15Z): the first four tries, then every tenth, not one line per try
+            if attempt < 4 or (attempt + 1) % 10 == 0:
+                log.warning("report_result: %s -- retrying in %.0f s (attempt %d)", exc, pause, attempt + 1)
             time.sleep(pause)
         except Exception as exc:
             log.error("report_result failed: %s", exc)
@@ -930,10 +941,24 @@ def _report(cfg: Config, assignment: Dict[str, Any], embeddings: list,
     return False
 
 
-# RT-1a: the pauses between the attempts of a completed report (4 attempts, ~14 s of pauses at most), and the
-# answers worth re-sending for. Everything else (4xx, 500) is the backend's answer.
+# RT-1a: the pauses between the attempts of a completed report, and the answers worth re-sending for. Everything else
+# (4xx, 500) is the backend's answer.
+# REPORT-GIVES-UP-EARLY (0.3.95; auditor-3, 12-26): a report whose item has its budget (received_at plus the item's
+# timeout) keeps being re-sent at REPORT_RETRY_CAP_S until the budget leaves no room for another attempt (the check in
+# _report). Without a budget the old schedule stays: four attempts, about 14 s of pauses.
 REPORT_RETRY_PAUSES = (2.0, 4.0, 8.0)
+REPORT_RETRY_CAP_S = 8.0
 REPORT_RETRY_STATUSES = frozenset({502, 503, 504})
+
+
+def _report_pauses(budgeted: bool):
+    """The pauses before each re-send of a completed report. Budgeted: 2, 4, 8 and then 8 again for as long as the
+    caller's budget check allows (never None). Unbudgeted: 2, 4, 8, then None = no further attempt."""
+    yield from REPORT_RETRY_PAUSES
+    if budgeted:
+        while True:
+            yield REPORT_RETRY_CAP_S
+    yield None
 
 
 class _RetryableReport(Exception):
@@ -1520,7 +1545,9 @@ PROCESS_BOOT_ID = uuid.uuid4().hex
 _OUR_CODES = ("runtime_unavailable", "model_unavailable", "json_object_unsupported_by_runtime",
               "chat_template_runtime_unsafe", "chat_template_missing", "chat_template_error", "labels_empty",
               "llm_item_missing_or_malformed", "model_load_failed", "model_not_in_catalog", "reply_to_malformed",
-              "reply_to_on_plaintext_item", "split_engine_bad_item")
+              "reply_to_on_plaintext_item", "split_engine_bad_item",
+              # SEALED-MISMATCH (0.3.95): the server's CODES must carry these too (backend/app/result_error.py, the server half)
+              "reply_to_missing", "reply_to_on_unsealed_job")
 _SUFFIX_RE = re.compile(r"^[A-Za-z0-9._/-]{1,128}$")      # model ids / version tags our codes carry
 _BARE_ONLY = ("chat_template_error",)          # its suffix is the template's own text: never forwarded
 
@@ -1543,6 +1570,23 @@ def _safe_error(exc: BaseException) -> str:
 
 class _Declined(Exception):
     """This node cannot take the item right now; it goes back to the queue."""
+
+
+_GATE_BUSY_ROUNDS = 0          # SPLIT-RECLAIM: gated rounds in a row that read 'busy' (the owner's share waits for three)
+
+
+def _wire_owner_memory(encoder, serve_duty, get_runner) -> None:
+    """OWNER-MEM: binds the owner-memory duty to what it acts on (the embedding encoder, the batch runner, the serve duty)
+    and sets the two room gates: while an act lasts, no embedding model and no batch model that is not resident is
+    loaded or offered. Called once by run(), after the serve duty exists (None when the duty stays off)."""
+    from . import owner_memory_duty as omd
+    from . import encoder as encmod
+    from . import llm as llmmod
+    omd.bind(encoder)
+    omd.bind_llm(get_runner)
+    omd.bind_duty(serve_duty)
+    encmod.set_owner_room_gate(lambda name=None: omd.room_allowed())   # before the room switch, so it holds with the switch at 0
+    llmmod.set_owner_room_gate(lambda: omd.room_allowed())
 
 
 def _llm_runner():
@@ -2156,13 +2200,27 @@ def _worker_loop(cfg: Config, encoder: Encoder, idx: int = 0,
                 log.warning("limits: the owner's limits are known -- pulling work again")
                 _write_pull_state(None)
             limits_wait_logged = None
-        global _GATE, _SERVE_LIMITS
+        global _GATE, _SERVE_LIMITS, _GATE_BUSY_ROUNDS
         reason = _gate_reason(node_limits)
         _SERVE_LIMITS = node_limits                  # S-D: the serve duty's gate uses the same limits
         if is_primary:
             _GATE = reason
+        if is_primary and reason is None:
+            _GATE_BUSY_ROUNDS = 0                    # a free round of the primary ends its run of busy rounds
         if reason is not None:
             log.info("gate: %s -> not pulling work this cycle", reason)
+            if is_primary:
+                # SPLIT-RECLAIM-UNREACHED (auditor-3 22:49:43Z): the round stops here, so the line that releases a split
+                # share for the owner (after the poll) is never reached while a gate is on. Released in this round.
+                # auditor-3 23:02:37Z: "busy" comes from one sample of 0.3 s, so it releases only from the third gated
+                # round in a row; every other word releases at once.
+                _GATE_BUSY_ROUNDS = _GATE_BUSY_ROUNDS + 1 if reason == "busy" else 0
+                if reason != "busy" or _GATE_BUSY_ROUNDS >= 3:
+                    try:
+                        from . import split_handoff
+                        split_handoff.reclaim_for_owner(reason)
+                    except Exception as exc:
+                        log.warning("split owner reclaim failed: %s", type(exc).__name__)
             if _sleep_or_drain(max(cfg.poll_min_s, 15)):
                 continue  # drain requested -> loop top breaks out
             continue
@@ -2206,7 +2264,10 @@ def _worker_loop(cfg: Config, encoder: Encoder, idx: int = 0,
             try:
                 from . import split_handoff
                 _split_gate = _gate_reason(node_limits) or ("paused" if _serve_paused() else None)
-                split_handoff.reclaim_for_owner(_split_gate)
+                # auditor-3 02:07:18Z, point 2: "busy" is one sample, read a second time here after a free first read; it
+                # releases nothing here (the run of three is counted in the gated branch only). Other words as before.
+                if _split_gate != "busy":
+                    split_handoff.reclaim_for_owner(_split_gate)
             except Exception as exc:
                 log.warning("split owner reclaim failed: %s", type(exc).__name__)
         if is_primary and resp.get("split_plans") and not _split_gate:
@@ -2556,6 +2617,11 @@ def _worker_loop(cfg: Config, encoder: Encoder, idx: int = 0,
                 else:
                     error = f"generate_error:{_safe_error(exc)}"
                     log.error("Generation failed: %s", _safe_error(exc))
+        elif error is None and sealed_mismatch_word(assignment.get("sealed_results"), embed_reply_to) is not None:
+            # SEALED-MISMATCH: the piece fails with its word; no vectors are encoded, none go out in clear
+            error = sealed_mismatch_word(assignment.get("sealed_results"), embed_reply_to)
+            embeddings = []
+            log.error("Sealed mismatch: subjob=%s word=%s", assignment.get("subjob_id"), error)
         elif error is None:
             try:
                 embeddings, gpu_seconds, model_sha_used = encoder.encode(
@@ -2705,11 +2771,22 @@ def run(cfg: Config) -> None:
     ).start()
     # Measured power for cost (idle baseline; per-item draw is taken in the worker).
     threading.Thread(target=_power_idle_loop, name="meshembed-power-idle", daemon=True).start()
+    # OWNER-MEM (0.3.95): the memory reader, one read every 5 s; its own thread, never the poll's. Always on: the build
+    # switch of steps 1 to 3 is removed (the steps are in; the operator's release decides the rollout).
+    from . import owner_memory_duty as _omd
+    threading.Thread(
+        target=_omd.loop,
+        args=(threading.Event(),
+              lambda: ((_HB_LIMITS or {}).get("reserve_ram_gb") if isinstance(_HB_LIMITS, dict) else None)),
+        name="meshembed-owner-memory", daemon=True,
+    ).start()
     # AR1 G9: the agent-host duty, ONLY with MESHEMBED_AGENT_HOST=1 on a designated host (signed policy, lane key,
     # mesh-agent, the root-made socket directory); otherwise a closed reason in the log and nothing runs.
     _start_agent_host(cfg)
     # S-D: the serve duty, ONLY on Linux with the root-installed launcher units and MESHEMBED_SERVE=1.
     _start_serve_duty(cfg)
+    # OWNER-MEM: the four wires (bindings and both room gates), after the serve duty exists (None when it stays off)
+    _wire_owner_memory(encoder, _SERVE_DUTY, lambda: _LLM_RUNNER)
     # M2 #4: overlay RTT probes for split inference, only when the owner enabled split.
     from . import probe as _probe
     if _probe.enabled():

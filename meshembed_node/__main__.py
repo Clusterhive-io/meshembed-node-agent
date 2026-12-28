@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 from typing import Optional
 import json
+import re
 import logging
 import os
 import sys
@@ -21,28 +22,38 @@ from . import pause as _pause                        # noqa: E402  logging/os/sy
 # pause check, inside _start_daemon; at module load they kept a paused task "Running" for ~30 s before it refused.
 
 
-def _save_credentials(backend: str, node_id: str, api_key: str) -> None:
-    import pathlib, stat
-    config_dir = pathlib.Path.home() / ".meshembed"
-    config_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    env_file = config_dir / ".env"
-    # Created 0600 from the start (umask 077 + rename): write-then-chmod left the key in a
-    # world-readable file for a moment.
-    import os as _os
-    old = _os.umask(0o077) if _os.name != "nt" else None
+def _save_credentials(backend: str, node_id: str, api_key: str, old_text=None) -> bool:
+    """Write the three lines of a registration into ~/.meshembed/.env and keep every other line (REGISTER-DROPS-SETTINGS).
+    `old_text` is what the file held BEFORE the server was asked (read_before). Returns True when the file is written.
+    When the write fails AFTER the server has answered (the old key is already withdrawn), the merged settings stay in
+    .env.new (same rights) and one plain sentence says so; nothing is written over the old file (auditor MAIN 11:25:40Z)."""
+    import pathlib
+    from .env_merge import merge_env, read_before, write_atomic
+    env_file = pathlib.Path.home() / ".meshembed" / ".env"
+    fallback = env_file.with_name(".env.new")
+    updates = {"MESHEMBED_BACKEND": backend, "MESHEMBED_NODE_API_KEY": api_key, "MESHEMBED_NODE_ID": node_id}
+    if old_text is None:
+        old_text = read_before(env_file)
+    if old_text is None:
+        merged = merge_env("", updates)
+        reason = "the file could not be read"
+    else:
+        merged = merge_env(old_text, updates)
+        reason = None
+    if reason is None:
+        try:
+            write_atomic(env_file, merged)
+            return True
+        except Exception as exc:  # noqa: BLE001 - the key must not be lost to a traceback
+            reason = f"the file could not be written ({type(exc).__name__})"
     try:
-        tmp = env_file.with_suffix(".env.tmp")
-        tmp.write_text(
-            f"MESHEMBED_BACKEND={backend}\n"
-            f"MESHEMBED_NODE_API_KEY={api_key}\n"
-            f"MESHEMBED_NODE_ID={node_id}\n",
-            encoding="utf-8",                       # RC-d: Config reads it as utf-8-sig on every OS
-        )
-        tmp.chmod(0o600)
-        _os.replace(tmp, env_file)
-    finally:
-        if old is not None:
-            _os.umask(old)
+        write_atomic(fallback, merged)
+        print(f"Error: {reason}. The new settings are in {fallback} (same rights). Once the program that holds "
+              f"{env_file.name} is closed, put that file in place of {env_file.name}.", file=sys.stderr)
+    except Exception as exc:  # noqa: BLE001
+        print(f"Error: {reason}, and {fallback} could not be written either ({type(exc).__name__}). "
+              f"The server has issued a new key for this machine; run register again with a new invite.", file=sys.stderr)
+    return False
 
 
 _INVITE_TOKEN_RE = __import__("re").compile(r"^[a-f0-9]{64}$")
@@ -80,7 +91,7 @@ def _cmd_register(args: argparse.Namespace) -> None:
         print(
             "Error: invite token format invalid — expected 64 hex characters\n"
             "       (lowercase a-f and 0-9, no spaces, no quotes).\n"
-            f"       Got: {token[:16]}{'…' if len(token) > 16 else ''} (length {len(token)})",
+            f"       Got a token of length {len(token)} (the token itself is not printed).",
             file=sys.stderr,
         )
         sys.exit(2)
@@ -139,6 +150,16 @@ def _cmd_register(args: argparse.Namespace) -> None:
         "vram_free_mb": vram_free_mb,
         "ram_free_mb":  ram_free_mb,
     }
+    # REGISTER-DROPS-SETTINGS (auditor MAIN 10:20:28Z): the settings file is read BEFORE the server is asked. A file that
+    # is there but cannot be read now stops the registration here: nothing is sent, the invite stays good.
+    import pathlib as _pl
+    from .env_merge import read_before
+    no_save = bool(getattr(args, "no_save", False))
+    old_settings = "" if no_save else read_before(_pl.Path.home() / ".meshembed" / ".env")
+    if not no_save and old_settings is None:
+        print("Error: ~/.meshembed/.env is there but cannot be read now; nothing was sent to the server. "
+              "Close the program that holds it, then run register again with the same invite.", file=sys.stderr)
+        sys.exit(1)
     try:
         resp = requests.post(f"{backend}/nodes/register", json=payload, timeout=15)
         resp.raise_for_status()
@@ -148,6 +169,8 @@ def _cmd_register(args: argparse.Namespace) -> None:
             detail = exc.response.json().get("detail", "")
         except Exception:
             pass
+        # INSTALL-LOG-KEY / auditor MAIN 10:20:28Z: a detail is printed only as a plain word (a list may quote what was sent)
+        plain = detail if isinstance(detail, str) and re.fullmatch(r"[a-z_]{1,60}", detail) else None
         # The same invite run a second time (finding F2, 2026-10-15: "409 invite_token_already_used"
         # although the first run HAD enrolled this machine). When this machine already holds
         # credentials for this backend, say so -- that is success, not an error.
@@ -157,7 +180,8 @@ def _cmd_register(args: argparse.Namespace) -> None:
                 print(f"This invite was already used, and this machine is already enrolled with {backend} "
                       f"as node {enrolled} (credentials in ~/.meshembed/.env). Nothing to do.")
                 sys.exit(0)
-        print(f"Error: {exc} — {detail}", file=sys.stderr)
+        code = getattr(exc.response, "status_code", "?")
+        print(f"Error: the server refused the request ({code})" + (f": {plain}" if plain else "."), file=sys.stderr)
         sys.exit(1)
     except Exception as exc:
         print(f"Error: {exc}", file=sys.stderr)
@@ -187,7 +211,8 @@ def _cmd_register(args: argparse.Namespace) -> None:
 
     # Save credentials to ~/.meshembed/.env unless --no-save was passed.
     if not getattr(args, "no_save", False):
-        _save_credentials(args.backend, data["node_id"], data["api_key"])
+        if not _save_credentials(args.backend, data["node_id"], data["api_key"], old_text=old_settings):
+            sys.exit(1)
         if not args.json:
             import pathlib
             env_path = pathlib.Path.home() / ".meshembed" / ".env"

@@ -416,6 +416,15 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             "gpu_uuid": _Handler.gpu_uuid,
         }
 
+        # REGISTER-DROPS-SETTINGS (auditor MAIN 10:20:28Z): the settings file is read before the server is asked; a file that
+        # is there but cannot be read now stops the registration here (nothing is sent; the invite stays good).
+        from .env_merge import read_before
+        import pathlib as _pl
+        old_settings = read_before(_pl.Path.home() / ".meshembed" / ".env")
+        if old_settings is None:
+            self._send_json(500, {"detail": "settings_unreadable"})
+            return
+
         req = urllib.request.Request(
             url=f"{_Handler.backend_url.rstrip('/')}/nodes/register",
             data=json.dumps(body).encode("utf-8"),
@@ -445,15 +454,21 @@ class _Handler(http.server.BaseHTTPRequestHandler):
 
         # Persist credentials to ~/.meshembed/.env (chmod 600) and
         # signal the main thread that we're done.
+        saved = False
         try:
-            _save_credentials(
+            saved = _save_credentials(
                 _Handler.backend_url,
                 node_id,
                 resp_data["api_key"],
+                old_text=old_settings,
             )
         except Exception:
             log.exception("setup.save_credentials.failed")
-            self._send_json(500, {"detail": "save_failed"})
+        if not saved:
+            # auditor MAIN 11:25:40Z: never answer success when the settings are not in place; the new settings are in
+            # .env.new (the save function says where), the answer is a closed word
+            log.error("setup.save_credentials.not_saved; the settings are in .env.new")
+            self._send_json(500, {"detail": "settings_not_saved"})
             return
 
         log.info(
@@ -477,18 +492,35 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             ).start()
 
 
-def _save_credentials(backend_url: str, node_id: str, api_key: str) -> None:
+def _save_credentials(backend_url: str, node_id: str, api_key: str, old_text=None) -> bool:
+    """The three lines of a registration into ~/.meshembed/.env; every other line kept (REGISTER-DROPS-SETTINGS). Returns True
+    when written. A write that fails after the server has answered leaves the merged settings in .env.new (same rights) and
+    returns False; nothing is written over the old file (auditor MAIN 11:25:40Z)."""
     import pathlib
-    env_dir = pathlib.Path.home() / ".meshembed"
-    env_dir.mkdir(parents=True, exist_ok=True)
-    env_file = env_dir / ".env"
-    env_file.write_text(
-        f"MESHEMBED_BACKEND={backend_url}\n"
-        f"MESHEMBED_NODE_API_KEY={api_key}\n"
-        f"MESHEMBED_NODE_ID={node_id}\n",
-        encoding="utf-8",                           # RC-d: Config reads it as utf-8-sig on every OS
-    )
-    env_file.chmod(0o600)
+    from .env_merge import merge_env, read_before, write_atomic
+    env_file = pathlib.Path.home() / ".meshembed" / ".env"
+    fallback = env_file.with_name(".env.new")
+    updates = {"MESHEMBED_BACKEND": backend_url, "MESHEMBED_NODE_API_KEY": api_key, "MESHEMBED_NODE_ID": node_id}
+    if old_text is None:
+        old_text = read_before(env_file)
+    if old_text is None:
+        merged, reason = merge_env("", updates), "the file could not be read"
+    else:
+        merged, reason = merge_env(old_text, updates), None
+    if reason is None:
+        try:
+            write_atomic(env_file, merged)
+            return True
+        except Exception as exc:  # noqa: BLE001
+            reason = f"the file could not be written ({type(exc).__name__})"
+    try:
+        write_atomic(fallback, merged)
+        log.error("settings: %s; the new settings are in %s (same rights); put them in place of %s once it is free",
+                  reason, fallback, env_file.name)
+    except Exception as exc:  # noqa: BLE001
+        log.error("settings: %s, and %s could not be written either (%s); run registration again with a new invite",
+                  reason, fallback, type(exc).__name__)
+    return False
 
 
 # ---------------------------------------------------------------------------

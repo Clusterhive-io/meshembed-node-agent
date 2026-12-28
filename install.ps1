@@ -70,26 +70,68 @@ function Test-NodePaused { return $null -ne (Get-Item -LiteralPath $PauseMarker 
 if ($env:MESHEMBED_AGENT_HOST -eq "1") { Warn "agent host: Linux only in phase 0 (agent_host_linux_only); installing the node without it" }
 if ($env:MESHEMBED_ENABLE_SERVE -eq "1") { Warn "serve: Linux root installs only (serve_linux_only); installing the node without it" }
 
+# INSTALL-LOG-KEY (auditor 03:23:00Z): the transcript can hold the invite token, the machine's key and the server's answer.
+# Masked in the file after every stop of the transcript, the whole file (an older run's log too), by value and by shape.
+function Hide-LogSecrets {
+    # Returns $true when the log is clean (or there is none), $false when the masking failed: then the log must not be sent.
+    param([string[]]$Values = @())
+    try {
+        $path = "$env:USERPROFILE\.meshembed\install.log"
+        if (-not (Test-Path -LiteralPath $path)) { return $true }
+        $text = [System.IO.File]::ReadAllText($path)
+        foreach ($v in $Values) { if ($v) { $text = $text.Replace($v, "***") } }
+        $text = [regex]::Replace($text, '[a-f0-9]{64}', '***')
+        [System.IO.File]::WriteAllText($path, $text)
+        return $true
+    } catch {
+        return $false
+    }
+}
+
 function FailWithDiagnostic($msg) {
     Write-Host ""
     Write-Host "  [X] FAILED at Step $($script:currentStep)/$TOTAL_STEPS" -ForegroundColor Red
     Write-Host "    $msg" -ForegroundColor Red
     Write-Host ""
     Write-Host "  State at failure:" -ForegroundColor Yellow
-    foreach ($k in $script:state.Keys) {
-        Write-Host "    ${k} = $($script:state[$k])" -ForegroundColor Yellow
+    # INSTALL-LOG-KEY: a fixed list of fields; the key is never printed, only whether it was set
+    foreach ($k in @("registered", "verified", "node_id", "node_number")) {
+        if ($script:state.ContainsKey($k)) {
+            Write-Host "    ${k} = $($script:state[$k])" -ForegroundColor Yellow
+        }
     }
+    Write-Host ("    api_key = " + $(if ($script:state.api_key) { "set" } else { "not set" })) -ForegroundColor Yellow
     Write-Host ""
     Write-Host "  Next steps:" -ForegroundColor Yellow
     if ($script:state.registered -and -not $script:state.verified) {
         Write-Host "    1. A node was registered (N-$($script:state.node_id)) but the install did not finish."
         Write-Host "       Delete it from the operator dashboard so the next attempt can register cleanly."
     }
-    Write-Host "    2. Send the full transcript at $configDir\install.log to ops@clusterhive.io."
-    Write-Host "    3. See https://meshembed.clusterhive.io/node-install-guide for common fixes."
+    Write-Host "    2. See https://meshembed.clusterhive.io/node-install-guide for common fixes."
     Write-Host ""
     if ($transcriptStarted) { try { Stop-Transcript | Out-Null } catch {} }
+    $logClean = Hide-LogSecrets -Values @($InviteToken, $ApiKey)
+    if ($logClean) {
+        Write-Host "    3. Send the full transcript at $configDir\install.log to ops@clusterhive.io."
+    } else {
+        Write-Host "  The log could not be cleaned. Do not send it." -ForegroundColor Red
+    }
+    Write-Host ""
     exit 1
+}
+
+# INSTALL-LOG-KEY cure (auditor MAIN 20:09:42Z): the failure printer uses these before the installer has set them (a failure before
+# the registration). Set-StrictMode made that a second error, so Hide-LogSecrets never ran and the invite stayed in install.log.
+$ApiKey = $null
+$transcriptStarted = $false
+$configDir = "$env:USERPROFILE\.meshembed"
+
+# INSTALL-LOG-KEY (auditor MAIN 10:20:28Z): an error nobody caught ends here, through the same printer and mask.
+$script:inTrap = $false
+trap {
+    if ($script:inTrap) { exit 1 }          # an error inside the printer itself ends here, once
+    $script:inTrap = $true
+    FailWithDiagnostic ("unexpected error: " + $_.Exception.Message)
 }
 
 # --- Transcript capture ------------------------------------------------
@@ -141,7 +183,7 @@ if ($UpgradeOnly) {
         $InviteToken = Read-Host "Invite token (64-hex from the operator dashboard)"
     }
     if (-not ($InviteToken -match '^[a-f0-9]{64}$')) {
-        FailWithDiagnostic "Invite token must be exactly 64 lowercase hex characters. Got: '$InviteToken' (length $($InviteToken.Length)). Generate a fresh token from the operator dashboard and pass it as -InviteToken."
+        FailWithDiagnostic "Invite token must be exactly 64 lowercase hex characters. Got a token of length $($InviteToken.Length) (the token itself is not printed). Generate a fresh token from the operator dashboard and pass it as -InviteToken."
     }
     Ok "Token format valid (64 hex chars)"
 }
@@ -293,7 +335,7 @@ if ($NodePython -ne "python") { Info "Self-update: the daemon runs $NodePython" 
 # were already on, forever, with no error. PACKAGE_SOURCE is kept as an alias so
 # a node still running an older daemon keeps working.
 # Fallback only for a bare `irm | iex` install; OTA passes MESHEMBED_RELEASE_TAG.
-$ReleaseTag = if ($env:MESHEMBED_RELEASE_TAG) { $env:MESHEMBED_RELEASE_TAG } else { "v0.3.94" }
+$ReleaseTag = if ($env:MESHEMBED_RELEASE_TAG) { $env:MESHEMBED_RELEASE_TAG } else { "v0.3.95" }
 $PackageSource = if ($env:MESHEMBED_PACKAGE_URL) {
     $env:MESHEMBED_PACKAGE_URL
 } elseif ($env:MESHEMBED_PACKAGE_SOURCE) {
@@ -739,13 +781,13 @@ if ($skipRegister) {
         FailWithDiagnostic "Registration failed (python exit $($proc.ExitCode)). See stderr above."
     }
     try { $reg = $registerJson | ConvertFrom-Json } catch {
-        FailWithDiagnostic "Could not parse registration response as JSON: $registerJson"
+        FailWithDiagnostic "Could not parse the registration response as JSON ($(if ($registerJson) { $registerJson.Length } else { 0 }) characters; the answer is not printed)."
     }
     $NodeId  = $reg.node_id
     $ApiKey  = $reg.api_key
     $NodeNum = $reg.node_number
     if (-not $ApiKey) {
-        FailWithDiagnostic "Registration response is missing api_key. Full response: $registerJson"
+        FailWithDiagnostic "Registration response is missing api_key (the answer is not printed)."
     }
     $script:state.registered = $true
     $script:state.node_id = $NodeId
@@ -1424,3 +1466,6 @@ if (Test-NodePaused) {
 }
 
 if ($transcriptStarted) { try { Stop-Transcript | Out-Null } catch {} }
+if (-not (Hide-LogSecrets -Values @($InviteToken, $ApiKey))) {
+    Write-Host "  The log could not be cleaned. Do not send it." -ForegroundColor Red
+}

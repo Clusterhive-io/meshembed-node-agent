@@ -59,6 +59,7 @@ REFUSAL_REASONS: Dict[str, str] = {
     "limits_reconcile_failed": "limits_failed", "model_disk_floor": "disk_floor",
     "model_not_staged": "model_missing", "model_sha_mismatch": "model_sha",
     "model_staging_not_regular_or_not_owned": "model_file", "split_serve_active": "split_active",
+    "plan_replayed": "plan_replayed",   # REPLAY-READS-AS-REFUSED (auditor-3 00:43:30Z): the new process's old plan, refused
 }
 # REFUSE-REPORT: these are never reported as a refusal of the plan (the duty keeps saying unit_not_answering)
 NOT_REFUSALS = ("start_rate_limited", "node_paused", "plan_expires_too_soon")
@@ -235,6 +236,7 @@ class ServeDuty:
         self._started_at = 0.0
         self._stopped_plan: Optional[str] = None            # a plan stopped once is never started again
         self._serving: Dict[str, Any] = {"running": False}
+        self._ready_plans: set = set()       # OWNER-MEM: plans that have answered once (their health stalls are not a load)
         self._reason = "no_plan"
         self._staging: Dict[str, str] = {}                 # F-2: sha -> "busy" | "done" | "failed"
         self._placed_done: set = set()                     # FIX B: shas whose "done" came from a verified PLACED copy (no staging file)
@@ -645,6 +647,38 @@ class ServeDuty:
                 self._active = None
                 self._reason = out.split(":", 1)[1]
         return out
+
+    def loading_plan(self) -> Optional[str]:
+        """OWNER-MEM (auditor-3 20:41:51Z, 23:02:37Z; developer 2026-12-26/27): the id of the plan whose load is ours right now,
+        or None. A plan is loading: a chat plan taken and not yet answered (only "unit_not_answering", and only until its
+        first answer); a split member whose unit runs (not held out); a split plan not yet answering. Read from status()
+        and the duty's own sets; no other state."""
+        with self._lock:
+            act = self._active
+        sp = self._split()
+        if act is None and sp is None:
+            return None
+        if sp is not None and sp.get("role") == "stage":
+            if self._blocked():
+                return None
+            pid = sp["plan_id"]
+            return pid if self.stage_running(pid) else None
+        st = self.status()
+        pid = st.get("plan_id")
+        if st.get("ready"):
+            if pid:
+                with self._lock:
+                    if len(self._ready_plans) >= 64:
+                        self._ready_plans.clear()
+                    self._ready_plans.add(pid)
+            return None
+        if not pid or pid in self._ready_plans:
+            return None
+        return pid if st.get("reason") == "unit_not_answering" else None
+
+    def loading(self) -> bool:
+        """The boolean form of loading_plan()."""
+        return self.loading_plan() is not None
 
     def stop(self) -> None:
         with self._lock:

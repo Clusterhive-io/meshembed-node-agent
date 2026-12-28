@@ -6,6 +6,8 @@ test user, since the tests do not run as root)."""
 import os
 import stat
 import subprocess
+import shutil
+import tempfile
 import sys
 import time
 from pathlib import Path
@@ -38,7 +40,14 @@ def _venv(path: Path, dist: bool = True) -> Path:
 
 def _run(home: Path, prev: str, cur: str = "/opt/meshembed-node/.venv", venv_py: str = sys.executable,
          argv_tail: str = ""):
-    env = dict(os.environ, VENV_PY=venv_py, RETIRE_UID=str(os.getuid()), RETIRE_GID=str(os.getgid()))
+    # TEST-MIDNIGHT-DATE: the installer names the retired folder with `date -u +%Y%m%d` at the moment it runs. A shim pins
+    # that date to TODAY (read once at import), so a run that crosses UTC midnight still names what the test expects.
+    shim_dir = tempfile.mkdtemp()
+    (Path(shim_dir) / "date").write_text(
+        f'#!/bin/sh\nif [ "$*" = "-u +%Y%m%d" ]; then echo {TODAY}; else exec /usr/bin/date "$@"; fi\n')
+    (Path(shim_dir) / "date").chmod(0o755)
+    env = dict(os.environ, VENV_PY=venv_py, RETIRE_UID=str(os.getuid()), RETIRE_GID=str(os.getgid()),
+               PATH=shim_dir + os.pathsep + os.environ.get("PATH", ""))
     # OV-1: exactly the call site's shape: the installer's errexit, the call as the LAST command of an && list inside an
     # if / else, then a marker. Every test asserts the marker: a refusal must never abort the installer.
     script = ("set -euo pipefail\n" + STUBS + _func(home)
@@ -46,7 +55,10 @@ def _run(home: Path, prev: str, cur: str = "/opt/meshembed-node/.venv", venv_py:
               + 'if node_paused; then echo PAUSED\n'
               + f'else systemctl_restart_ok && ok "Daemon restarted" && retire_prev_venv "{prev}" "{cur}"; fi\n'
               + 'echo INSTALLER-CONTINUES\necho "RETIRED=${RETIRED_VENV:-}"\n')
-    p = subprocess.run(["bash", "-c", script + argv_tail], capture_output=True, text=True, env=env)
+    try:
+        p = subprocess.run(["bash", "-c", script + argv_tail], capture_output=True, text=True, env=env)
+    finally:
+        shutil.rmtree(shim_dir, ignore_errors=True)
     out = p.stdout + p.stderr
     assert p.returncode == 0 and "INSTALLER-CONTINUES" in out, ("the installer must continue", p.returncode, out)
     return p.returncode, out

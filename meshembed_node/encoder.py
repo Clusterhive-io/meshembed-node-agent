@@ -258,6 +258,35 @@ def _fmt_mb(value) -> str:
     return "None" if value is None else f"{float(value):.1f}"
 
 
+# OWNER-MEM: our own loads are counted in own_load.py (shared with the batch runner and the serve plan)
+from . import own_load as _own_load
+_OWN_LOAD = _own_load._OWN_LOAD
+_OWN_LOAD_LOCK = _own_load._OWN_LOAD_LOCK
+
+
+def own_load_begin(now: Optional[float] = None) -> None:
+    _own_load.begin(now)
+
+
+def own_load_end() -> None:
+    _own_load.end()
+
+
+def own_load_pending(now: Optional[float] = None, max_s: float = 300.0) -> bool:
+    """True while one of our loads runs and has run less than max_s (the count for level 2 begins when the load ends,
+    or after five minutes, whichever is first)."""
+    return _own_load.pending(now, max_s)
+
+
+# OWNER-MEM (0.3.95): the owner's act says no room for any model while it lasts; the worker sets it (owner_memory_duty)
+_OWNER_ROOM_GATE = lambda name=None: True
+
+
+def set_owner_room_gate(fn) -> None:
+    global _OWNER_ROOM_GATE
+    _OWNER_ROOM_GATE = fn if fn is not None else (lambda name=None: True)
+
+
 def embed_room_ok(name: str, readings=None, size_bytes=None) -> bool:
     """B1: is there room to hold `name` now? readings = (available, reserve, headroom) in MB; size_bytes = the verified
     size of the model's files. Anything missing is no room (fail closed)."""
@@ -265,6 +294,21 @@ def embed_room_ok(name: str, readings=None, size_bytes=None) -> bool:
         return False
     avail, reserve, headroom = readings
     need = size_bytes * EMBED_RAM_FACTOR / MIB
+    return avail - reserve - headroom >= need
+
+
+# EMBED-ROOM-FLAP (0.3.95; auditor-3, 12-26): a model that has dropped out comes back only with this margin on its need,
+# so a list at the edge does not change at every poll. The first offer after a start has no margin; staying offered has none.
+EMBED_ROOM_RETURN_MARGIN = 1.25
+
+
+def embed_room_return_ok(readings, size_bytes) -> bool:
+    """The room for a model coming BACK (it was offered before and dropped out): available minus the reserve minus the
+    split headroom must cover its need times EMBED_ROOM_RETURN_MARGIN. Unknown readings or size: no room (fail closed)."""
+    if readings is None or size_bytes is None or not EMBED_RAM_FACTOR:
+        return False
+    avail, reserve, headroom = readings
+    need = size_bytes * EMBED_RAM_FACTOR / MIB * EMBED_ROOM_RETURN_MARGIN
     return avail - reserve - headroom >= need
 
 
@@ -676,10 +720,26 @@ class Encoder:
         """B1: the models with room. The log says when the set CHANGES, not at every poll: one line when a sized model
         loses room (each one with its own need), one when an offered model has room again. A model whose size is not
         known yet (being verified) is not offered and is not logged: that is not a memory question. Switch off: nothing."""
+        if not _OWNER_ROOM_GATE(None):              # OWNER-MEM level 1 (auditor-3 17:55:14Z): nothing is offered while the act lasts
+            return []
         if not room_check_on():
             return out
-        offered = [o for o in out if self.room(o["model_id"], readings)]
+        prev = getattr(self, "_offered_prev", frozenset())
+        ever = getattr(self, "_ever_offered", frozenset())
+        sizes0 = getattr(self, "_size_by_model", {})
+
+        def _has_room(o):
+            name = o["model_id"]
+            # EMBED-ROOM-FLAP: a model that dropped out and comes back needs the return margin; the rest use the room as is
+            if name in prev or name not in ever or name in getattr(self, "_cache", {}) or readings is None:
+                return self.room(name, readings)
+            return embed_room_return_ok(readings, sizes0.get(name))
+
+        offered = [o for o in out if _has_room(o)]
         offered_ids = {o["model_id"] for o in offered}
+        if readings is not None:                 # a failed reading is not a drop-out: the state is written only from a real reading
+            self._offered_prev = frozenset(offered_ids)
+            self._ever_offered = frozenset(ever | offered_ids)
         sizes = getattr(self, "_size_by_model", {})
         resident = getattr(self, "_cache", {})
         sized_missing = {
@@ -823,6 +883,15 @@ class Encoder:
     def room(self, name: Optional[str] = None, readings=_UNREAD) -> bool:
         """B1: is there room for `name` (None = any model)? A model already in memory needs nothing and is always offered.
         `readings` is read once per poll by installed_models; a single model reads them here. Anything unreadable: no room."""
+        if name is not None:                        # a model already loaded is used for the piece in hand (auditor-3 17:55:14Z)
+            try:
+                with self._lock:
+                    if name in self._cache:
+                        return True
+            except AttributeError:                  # a bare encoder (no constructor): nothing is resident
+                pass
+        if not _OWNER_ROOM_GATE(name):              # OWNER-MEM level 1: no NEW model while the act lasts, before the switch
+            return False
         if not room_check_on():                     # MESHEMBED_EMBED_ROOM_CHECK=0: no room question, no memory reading
             return True
         if name is not None:
@@ -855,6 +924,26 @@ class Encoder:
             if reason == "idle":
                 self._idle_release_off = True
         return alive
+
+    def release_unused(self, reason: str) -> bool:
+        """OWNER-MEM (0.3.95 step 2): give back every resident model that is not in use right now, for an owner's act. The
+        same release as the idle one (gc, the accelerator release, the heap trim, the self-check), without the idle wait; the
+        sha stays known, so the models are still offered and load again at the next request. Never waits for a busy encoder."""
+        if not self._lock.acquire(blocking=False):
+            return False
+        try:
+            if not self._cache or self._busy:
+                return False
+            names = list(self._cache)
+            refs = [weakref.ref(entry[0]) for entry in self._cache.values()]
+            for entry in self._cache.values():
+                _drop_model(entry[0])
+            entry = None                                   # no local may keep the last model alive
+            self._cache.clear()
+        finally:
+            self._lock.release()
+        self._release_models(names, reason, refs, detail="")
+        return True
 
     def release_idle(self, now: Optional[float] = None, ttl: Optional[float] = None) -> bool:
         """B2: drop every resident model after `ttl` seconds with no encode and none in flight. Never waits for the
@@ -1051,6 +1140,7 @@ class Encoder:
         except Exception as exc:                       # network / hub errors: not loadable now, never unverified
             log.warning("encoder.pin_prepare_failed model=%s exc=%s", name, type(exc).__name__)
             return None, ""
+        own_load_begin()                          # OWNER-MEM: our own load is not the owner's need (auditor-3 18:35:58Z)
         try:
             st_instance = _ST(local_dir, device=_DEVICE, local_files_only=True, trust_remote_code=False)
             st_instance = _apply_precision(st_instance, name)
@@ -1060,6 +1150,8 @@ class Encoder:
                 name, exc,
             )
             return None, ""
+        finally:
+            own_load_end()                        # one end, on every path (auditor-3 20:32:08Z, point 4)
         try:
             sha = _compute_model_sha(st_instance, name)
         except Exception:

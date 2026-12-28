@@ -162,13 +162,26 @@ def _total_ram_gb() -> float:
         return 0.0
 
 
+# OWNER-MEM (auditor-3 20:36:29Z): while the owner's act lasts, no batch model that is not resident is loaded and none is
+# offered; the resident one keeps serving the piece in hand. The worker sets the gate (owner_memory_duty.room_allowed).
+_OWNER_ROOM = lambda: True
+
+
+def set_owner_room_gate(fn) -> None:
+    global _OWNER_ROOM
+    _OWNER_ROOM = fn if fn is not None else (lambda: True)
+
+
 def fits_now(spec: "ModelSpec") -> bool:
     """Fresh check before LOADING: the model is resident, or available memory
     (plus what the resident model would give back) minus the reserve covers it.
     False means decline the item rather than load into a thrashing host: node
-    23711, 2026-09-27, sat in D state loading the 3B with ~230 MB available."""
+    23711, 2026-09-27, sat in D state loading the 3B with ~230 MB available.
+    While the owner's act lasts, a model that is not resident is not loaded (OWNER-MEM)."""
     if spec.model_id == _loaded_id():
         return True
+    if not _OWNER_ROOM():
+        return False
     return _usable_ram_gb() + _loaded_gb() - ram_reserve_gb() >= spec.min_ram_gb
 
 
@@ -878,7 +891,10 @@ def installed_llm_models() -> List[dict]:
             # model's measured anon working set (ram_required_anon_mb); "mmap" = the old figure.
             "load_mode": load_mode(),
         }
+        # OWNER-MEM: while the act lasts only the resident model is offered (a model that is not resident would be
+        # loaded for the piece, and the owner's memory is what it takes)
         for s in servable_models()
+        if _OWNER_ROOM() or s.model_id == _loaded_id()
     ]
 
 
@@ -1162,6 +1178,33 @@ class LlamaRunner:
         finally:
             self._lock.release()
 
+    def holds_model(self) -> bool:
+        """True while a batch model is resident (no lock: a read for the owner's act, which asks again)."""
+        return self._model is not None
+
+    def unload_for_owner(self) -> bool:
+        """OWNER-MEM level 1 (auditor-3 18:35:58Z, point 1): a resident batch model that is not in use goes at once,
+        whatever its idle time -- the owner's need is now. A runner in use holds the lock and is skipped; the act asks
+        again on the next read. Returns True when it unloaded something."""
+        if self._model is None:
+            return False
+        if not self._lock.acquire(blocking=False):
+            return False
+        try:
+            if self._model is None:
+                return False
+            mid = self._loaded_id
+            self._model = None
+            self._loaded_id = None
+            global _LOADED
+            _LOADED = None
+            import gc
+            gc.collect()
+            log.warning("llm: unloaded %s for the owner's memory (level 1, OWNER-MEM)", mid)
+            return True
+        finally:
+            self._lock.release()
+
     def unload_for_split(self, model_id: str) -> bool:
         """CANARY-HOLD (b): the backend asks this node to drop its BATCH copy of `model_id` so a serve split of the
         same model can form. Only that model, and only between items: a runner in use holds the lock, so a busy
@@ -1187,6 +1230,15 @@ class LlamaRunner:
             self._lock.release()
 
     def _load(self, spec: ModelSpec):
+        # OWNER-MEM (auditor-3 20:32:08Z, point 1): the batch model's load is our own, counted as the embedding one is
+        from .own_load import begin as _own_begin, end as _own_end
+        _own_begin()
+        try:
+            return self._load_inner(spec)
+        finally:
+            _own_end()
+
+    def _load_inner(self, spec: ModelSpec):
         if not runtime_available():                # never import an unsafe runtime
             raise RuntimeError("runtime_unavailable")
         from llama_cpp import Llama

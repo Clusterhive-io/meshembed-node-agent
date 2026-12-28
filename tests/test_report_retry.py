@@ -70,9 +70,19 @@ def test_a_completed_report_is_re_sent_after_a_transient_failure(wire, first):
     assert wire["posts"][0]["payload"] == wire["posts"][1]["payload"], "the same report, the same token"
 
 
-def test_the_retries_are_bounded(wire):
-    wire["answers"] = [503, 503, 503, 503]
+def test_the_retries_end_before_the_items_budget(wire):
+    """REPORT-GIVES-UP-EARLY (0.3.95): with the item's budget known, the re-sends go on at 8 s until the budget leaves no
+    room for another attempt; the last one starts before the item's end (received 1000, 120 s)."""
+    wire["answers"] = [503] * 60
     assert _send() is False
+    assert wire["sleeps"][:3] == [2.0, 4.0, 8.0] and set(wire["sleeps"][3:]) == {8.0}
+    assert all(p["at"] + p["timeout"] <= 1120.0 for p in wire["posts"])
+    assert wire["posts"][-1]["at"] + 8.0 + 1.0 >= 1120.0 - 1.0, "it stopped because the budget was used up"
+
+
+def test_without_a_budget_the_four_attempts_stay(wire):
+    wire["answers"] = [503, 503, 503, 503]
+    assert _send(received_at=None) is False
     assert len(wire["posts"]) == 4 and wire["sleeps"] == [2.0, 4.0, 8.0]
 
 

@@ -40,6 +40,15 @@ class _H(BaseHTTPRequestHandler):
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         _H.seen.append((self.path, body))
+        if _H.mode == "reset":
+            # the engine goes in the middle of an answer (a revoke ends it): the length promised, a part sent, the socket closed
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", "1000")
+            self.end_headers()
+            self.wfile.write(b'{"choices": [')
+            self.close_connection = True
+            return
         if _H.mode == "500":
             self._send({"error": {"message": "rpc stage said something long"}}, 500)
         elif _H.mode == "400":
@@ -135,6 +144,16 @@ def test_an_engine_5xx_is_a_chain_fault_with_the_bare_code(engine, item):
     with pytest.raises(E.SplitInfraError) as e:
         E.generate(item[0], item[1], "ab" * 32, sock=engine)
     assert e.value.code == "split_engine_error" and str(e.value) == "split_engine_error"
+
+
+@pytest.mark.parametrize("item", [CHAT, PROMPT])
+def test_an_engine_that_goes_in_the_middle_of_an_answer_is_engine_down(engine, item):
+    """auditor-3 23:02:37Z, point 3: a revoke that ends the engine during an answer is a chain fault (the same word as a dead
+    engine), so the server does not count it as a try."""
+    _H.mode = "reset"
+    with pytest.raises(E.SplitInfraError) as e:
+        E.generate(item[0], item[1], "ab" * 32, sock=engine)
+    assert e.value.code == "split_engine_down"
 
 
 @pytest.mark.parametrize("item", [CHAT, PROMPT])
