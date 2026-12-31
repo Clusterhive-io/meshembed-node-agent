@@ -19,6 +19,10 @@ from typing import Any, Dict, List, Optional
 import psutil
 import requests
 
+from pathlib import Path
+
+from . import os_restart_duty
+from . import pause as _pause
 from .config import Config
 from .sealed_flag import sealed_mismatch_word
 from .encoder import Encoder, GPU_MODEL, embed_room_ok, room_check_on, vram_free_mb, configured_precision
@@ -62,7 +66,7 @@ def _drain_grace(raw: Optional[str], default: float = 15.0) -> float:
 DRAIN_GRACE_S = _drain_grace(os.environ.get("MESHEMBED_DRAIN_GRACE_S"))
 
 
-def _drain_watchdog(cfg: "Config", grace: float, _exit=os._exit) -> None:
+def _drain_watchdog(cfg: "Config", grace: float, _exit=os._exit, code=0) -> None:
     """Hard bound on shutdown: sleep `grace`, then release what is held and exit.
     Runs on a daemon thread, so a drain that completes first simply ends the
     process and this never fires."""
@@ -85,7 +89,7 @@ def _drain_watchdog(cfg: "Config", grace: float, _exit=os._exit) -> None:
             h.flush()
         except Exception:
             pass
-    _exit(0)
+    _exit(code() if callable(code) else code)     # the code is read when it fires, not when it was started
 
 
 def _install_drain_handlers(cfg: Optional["Config"] = None) -> None:
@@ -95,8 +99,15 @@ def _install_drain_handlers(cfg: Optional["Config"] = None) -> None:
     import signal
 
     def _on_signal(signum, _frame):  # noqa: ANN001
-        if _DRAIN.is_set():  # second signal -> the operator wants out NOW
-            log.warning("drain: second signal (%s) — exiting immediately", signum)
+        if _DRAIN.is_set():
+            from . import os_restart_duty as _rd
+            if _rd.take_first_signal():     # our own restart's drain: this is the first signal; the code goes back to 0
+                log.warning("drain: signal %s during the OS restart's drain -- leaving with 0 after it", signum)
+                if cfg is not None:
+                    threading.Thread(target=_drain_watchdog, args=(cfg, DRAIN_GRACE_S),
+                                     name="meshembed-drain-watchdog", daemon=True).start()
+                return
+            log.warning("drain: second signal (%s) — exiting immediately", signum)  # second signal -> the operator wants out NOW
             raise SystemExit(0)
         log.warning(
             "drain: signal %s received — finishing the current subjob (up to %.0f s), "
@@ -122,13 +133,15 @@ def exit_after_drain(_exit=os._exit) -> None:
     llama-cpp are loaded. On 187 (M60, 2026-10-17) that aborted with a core dump
     (SIGABRT) at stop, and an earlier stop took 84 s. The work is reported and
     nothing is held at this point, so exit the way the drain watchdog does:
-    flush the log handlers and skip the native finalisers."""
+    flush the log handlers and skip the native finalisers. The code is 0, or the OS restart's 4 (os_restart_duty)."""
+    from . import os_restart_duty as _rd
+    code = _rd.exit_code()
     for h in logging.getLogger().handlers:
         try:
             h.flush()
         except Exception:
             pass
-    _exit(0)
+    _exit(code)
 
 
 def _sleep_or_drain(seconds: float) -> bool:
@@ -1878,6 +1891,7 @@ def _start_agent_host(cfg: Config) -> str:
 
 
 _SERVE_DUTY: Any = None
+_SERVE_THREAD: Optional[threading.Thread] = None     # kept for the OS restart's leave (joined for up to 120 s)
 _SERVE_OFF = "serve_off"
 _SERVE_LIMITS: Optional[Dict[str, Any]] = None
 
@@ -1892,7 +1906,7 @@ def _serve_paused() -> bool:
 
 def _start_serve_duty(cfg: Config) -> str:
     """S-D: start the serve duty thread, or record why it stays off (hw.serve.reason)."""
-    global _SERVE_DUTY, _SERVE_OFF
+    global _SERVE_DUTY, _SERVE_OFF, _SERVE_THREAD
     try:                                                # W-3 (v0.3.80): the import and why_off inside the try
         from . import serve_duty as SDY
         off = SDY.why_off(dict(os.environ))
@@ -1911,7 +1925,8 @@ def _start_serve_duty(cfg: Config) -> str:
         duty = SDY.ServeDuty(cfg.node_id, node_post, gate=lambda: _gate_reason(_SERVE_LIMITS),
                              paused=_serve_paused, stage=SDY.stage_from_catalogue,
                              model_id_for=SDY.model_id_from_catalogue, staging=SDY.STAGING)   # SERVE-DISK-1 P1
-        threading.Thread(target=duty.run, args=(_DRAIN,), name="meshembed-serve", daemon=True).start()
+        _SERVE_THREAD = threading.Thread(target=duty.run, args=(_DRAIN,), name="meshembed-serve", daemon=True)
+        _SERVE_THREAD.start()
         _SERVE_DUTY = duty
         return "started"
     except Exception as exc:                          # never takes the node down
@@ -2785,6 +2800,10 @@ def run(cfg: Config) -> None:
     _start_agent_host(cfg)
     # S-D: the serve duty, ONLY on Linux with the root-installed launcher units and MESHEMBED_SERVE=1.
     _start_serve_duty(cfg)
+    try:                                                  # OS-UPDATE-RESTARTS-AGENT: the minute thread (Linux); never takes the node down
+        _start_os_restart_agent(cfg)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("os_restart agent not started: %s", type(exc).__name__)
     # OWNER-MEM: the four wires (bindings and both room gates), after the serve duty exists (None when it stays off)
     _wire_owner_memory(encoder, _SERVE_DUTY, lambda: _LLM_RUNNER)
     # M2 #4: overlay RTT probes for split inference, only when the owner enabled split.
@@ -2827,6 +2846,7 @@ def run(cfg: Config) -> None:
     if workers == 1:
         # Identical to the pre-concurrency path: no threads, no surprises.
         _worker_loop(cfg, encoder, 0, primary=True)
+        _os_restart_leave(cfg)
         _restart_if_requested()
         return
 
@@ -2840,7 +2860,76 @@ def run(cfg: Config) -> None:
         threads.append(t)
     for t in threads:
         t.join()
+    _os_restart_leave(cfg)
     _restart_if_requested()
+
+
+def _os_restart_quiet() -> bool:
+    """OS-UPDATE-RESTARTS-AGENT's quiet moment (auditor-3 00:20:35Z items 1-3, 00:27:16Z item 6): no held work, no split
+    share, no update of ours pending, between two questions, and the chat not loading a model (a restart would throw that
+    away). Any failure to read one of them means "not quiet"."""
+    from . import serve_client as _sc
+    from . import split_handoff as _sh
+    from . import os_restart_caller as _oc
+    try:
+        split = _sh.split_running()
+        loading = bool(_SERVE_DUTY is not None and _SERVE_DUTY.loading())
+    except Exception:                                      # noqa: BLE001
+        return False
+    return _oc.quiet_moment(held=any(_HELD.values()), split_share=bool(split) or loading,
+                            delegated=bool(_DELEGATED["tag"]), between_questions=not _sc.ANSWERING.is_set())
+
+
+def _start_leave_watchdog(cfg: "Config") -> None:
+    """The leave's watchdog: starts WITH the drain (on_drain), 120 s, and the code is read when it fires."""
+    threading.Thread(target=_drain_watchdog, args=(cfg, os_restart_duty.LEAVE_WAIT_S),
+                     kwargs={"code": os_restart_duty.exit_code}, name="meshembed-os-restart-watchdog",
+                     daemon=True).start()
+
+
+def _start_os_restart_agent(cfg: "Config") -> None:
+    """OS-UPDATE-RESTARTS-AGENT (auditor-3 00:20:35Z, item 5): the minute thread, on Linux only."""
+    if not os_restart_duty.on_linux():
+        return
+
+    def read_libs() -> Optional[Dict[str, Any]]:
+        try:
+            return json.loads(os_restart_duty.LIBS_PATH.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return None
+
+    duty = os_restart_duty.Duty(
+        drain=_DRAIN, quiet=_os_restart_quiet, paused=lambda: _pause.paused(), on_drain=lambda: _start_leave_watchdog(cfg),
+        systemd=os_restart_duty.under_systemd, platform_ok=os_restart_duty.on_linux,
+        read_maps=lambda: Path("/proc/self/maps").read_text(encoding="utf-8", errors="replace"),
+        read_libs=read_libs, chat_pid=_chat_main_pid)
+    os_restart_duty.start(duty)
+
+
+def _chat_main_pid() -> Optional[int]:
+    """The running chat server's process number (the launcher's units), 0 and absent count as none."""
+    import subprocess as _sp
+    for unit in ("meshembed-serve.service", "meshembed-serve-nodraft.service"):
+        out = _sp.run(["systemctl", "show", "-p", "MainPID", "--value", unit], capture_output=True, text=True, timeout=10)
+        try:
+            pid = int((out.stdout or "").strip() or "0")
+        except ValueError:
+            pid = 0
+        if pid > 0:
+            return pid
+    return None
+
+
+def _os_restart_leave(cfg: "Config") -> None:
+    """OS-UPDATE-RESTARTS-AGENT's leave (auditor-3 00:20:35Z): the workers are through; the answer thread is joined for up to
+    120 s (the watchdog started with the drain, on_drain, with the same code); then exit_after_drain leaves with the code.
+    The owner's own restart (_RESTART) goes first and this does nothing."""
+    if not os_restart_duty.leave_wanted() or _RESTART.is_set():
+        return
+    t = _SERVE_THREAD
+    if t is not None and t.is_alive():
+        t.join(os_restart_duty.LEAVE_WAIT_S)
+    log.info("os_restart: leaving after the drain (answer thread %s)", "done" if not (t and t.is_alive()) else "still running")
 
 
 _LAST_DESIRED_STATE: Optional[str] = None

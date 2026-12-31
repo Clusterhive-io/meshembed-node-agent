@@ -39,6 +39,7 @@ from . import stage_pace as SPACE
 from . import split_launch as _SLN
 from .split_launch import NODE_ID_FILE, Refused, _ENV, _root_owned, _write, node_id, read_request
 from .split_plan_verify import NonceStore, PlanRejected
+from .libs_stale import stale_library_loaded
 
 UNIT = "meshembed-serve"
 UNIT_NODRAFT = "meshembed-serve-nodraft"   # the SIGNED plan's draft_sha null selects it (auditor 19:22Z (b))
@@ -317,6 +318,67 @@ def _protected(state: Path, req_shas: Any = ()) -> Optional[set]:
     return keep
 
 
+# OS-UPDATE-RESTARTS-AGENT (design Rev 3): once an hour, while the chat server runs, the launcher looks at its maps for a
+# replaced library and writes the answer into its own libs.json (pid, stale, at). Never raises: a read problem is one word.
+LIBS_FILE = "libs.json"
+LIBS_STAMP = "libs.stamp"
+LIBS_EVERY_S = 3600
+
+
+def _read_maps(pid: int) -> str:
+    return Path(f"/proc/{pid}/maps").read_text(encoding="utf-8", errors="replace")
+
+
+def _running_chat_pid(state: Path, runner: Callable[..., Any] = subprocess.run) -> Optional[int]:
+    """The MainPID of the chat unit that running.json names; None when none runs (or it cannot be asked)."""
+    rec = _read_json(state / "running.json")
+    unit = rec.get("unit") if rec.get("plan_id") else None
+    if unit not in (UNIT, UNIT_NODRAFT):
+        return None
+    r = runner(["systemctl", "show", "-p", "MainPID", "--value", f"{unit}.service"], capture_output=True,
+               text=True, timeout=20, env=_ENV)
+    try:
+        pid = int((r.stdout or "").strip())
+    except ValueError:
+        return None
+    return pid or None
+
+
+def maybe_look_at_libs(state: Path, now: float, pid: Any, *,
+                       read_maps: Callable[[int], str] = _read_maps) -> Optional[bool]:
+    """Once an hour. `pid` is a number or a callable that asks for it: it is asked only when the hour is due (auditor-3
+    22:58:18Z). Nothing running (no pid, or 0): stale false, pid 0, nothing read. Returns the sign, or None when it did not
+    look (within the hour, or a read problem: one word on the log, no libs.json; the stamp is still written, so the next
+    try is in an hour). There is NO guard "only if the file at that path exists anew": a new version often has a new file
+    name (libstdc++.so.6.0.33 becomes .34), and such a guard would miss exactly that; the one restart in 24 hours is the
+    guard against restarting for ever (auditor MAIN 22:57:12Z, auditor-3 22:58:18Z)."""
+    try:
+        try:
+            last = float((state / LIBS_STAMP).read_text(encoding="ascii").strip())
+        except (OSError, ValueError):
+            last = None
+        if last is not None and 0 <= now - last < LIBS_EVERY_S:
+            return None
+        if callable(pid):
+            pid = pid()
+        if not pid:
+            stale, shown = False, 0
+        else:
+            stale, shown = stale_library_loaded(read_maps(pid)), int(pid)
+        state.mkdir(mode=0o755, parents=True, exist_ok=True)
+        _write(state / LIBS_FILE, json.dumps({"pid": shown, "stale": stale, "at": int(now)}) + "\n", 0o644)
+        _write(state / LIBS_STAMP, f"{int(now)}\n", 0o600)
+        return stale
+    except Exception as exc:                                   # noqa: BLE001
+        print(f"serve_launch: libs_error {type(exc).__name__}")
+        try:
+            state.mkdir(mode=0o755, parents=True, exist_ok=True)
+            _write(state / LIBS_STAMP, f"{int(now)}\n", 0o600)   # the next try is in an hour, not in 30 s
+        except Exception:                                          # noqa: BLE001
+            pass
+        return None
+
+
 def maybe_prune(state: Path, models: Path, now: float, units: Path, unit_active: Callable[[str], bool]) -> List[str]:
     """The periodic pass, at most once per PRUNE_EVERY_S, run ONLY from run() (D-1): one launcher instance at a time
     (a oneshot), so it never interleaves with a placement or a start. No prune while a serve split unit may be using
@@ -530,8 +592,12 @@ def run_once(request: Path, owner: str, *, state: Path = STATE_DIR, now: Optiona
             hs = settings or host_settings(physical_cores(), meminfo_mb())
             # 0640 root:mesh-serve: G0 runs AS mesh-serve and reads this file itself (auditor F1: 0600 root made
             # every start fail); same pattern as split_launch's stage.env / engine.env
+            try:
+                serve_gid = gid_of("mesh-serve")
+            except KeyError:                                 # N-C61: no group = no kit, the same word as a missing folder
+                raise Refused("io_error")
             _write_nf(etc / "serve.env", env_text(model, draft, plan, hs, plan["model_sha"], plan["draft_sha"]), 0o640,
-                      gid_of("mesh-serve"))
+                      serve_gid)
             d = units / f"{unit}.service.d"
             d.mkdir(mode=0o755, exist_ok=True)
             owner_text = dropin_text(plan["plan_id"], hs, remaining)
@@ -558,17 +624,32 @@ def run_once(request: Path, owner: str, *, state: Path = STATE_DIR, now: Optiona
             # the launcher died before recording the plan, and the plan could never become ready (F-3c). The record is
             # written only HERE, after every check above passed (LA-1), and cleared if the start cannot be queued.
             # The duty's health check and the backend's load deadline cover a slow start.
-            _set_running(state, plan["plan_id"], unit, now, renew_fields(plan))
             try:
+                _set_running(state, plan["plan_id"], unit, now, renew_fields(plan))
                 systemctl("restart", "--no-block", f"{unit}.service")
             except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
                 _set_running(state, None, None, now)
                 raise
+            except OSError:
+                # N-C61 (auditor-3): an OS error (no systemctl, a write that fails) is a refusal word with the plan's id
+                # in result.json, like the limits applier's refused:io_error, never a traceback out of run().
+                try:
+                    _set_running(state, None, None, now)
+                except OSError:
+                    pass                                   # the record could not be cleared either; the word still stands
+                raise Refused("io_error")
             code = f"started:{plan['plan_id']}"
     except (Refused, PlanRejected) as exc:
         code = f"refused:{exc}"
     except subprocess.SubprocessError:                       # CalledProcessError, TimeoutExpired (IOB-1b)
         code = "systemctl_failed"
+    except OSError:
+        # N-C61 (auditor-3 00:17:01Z): a start with a missing kit folder (etc, models, units) is a refusal word with
+        # the plan's id, never a traceback. Only a START becomes a word: a stop or renew error stays an error (a server
+        # may be running on), and the running record is NOT touched here (the inner handler clears it for its restart).
+        if not (isinstance(req, dict) and req.get("action") == "start"):
+            raise
+        code = "refused:io_error"
     state.mkdir(mode=0o755, parents=True, exist_ok=True)
     if code == RATE_LIMITED:
         # R1: the request file is already truncated; keep the START (root-only) for the next run instead of losing it
@@ -785,6 +866,11 @@ def run(request: Path, owner: str, *, state: Path = STATE_DIR, max_rounds: int =
         _set_running(state, None, None, t_now)
     # SERVE-DISK-1 D-1: the prune runs ONLY here (one oneshot instance at a time), after the requests are handled
     maybe_prune(state, kw.get("models", MODELS), time.time() if now is None else now, kw.get("units", UNITS), unit_active)
+    # OS-UPDATE-RESTARTS-AGENT: the hourly look at the chat server's libraries, after the prune (never raises)
+    try:
+        maybe_look_at_libs(state, time.time() if now is None else now, lambda: _running_chat_pid(state))
+    except Exception as exc:                                   # noqa: BLE001
+        print(f"serve_launch: libs_error {type(exc).__name__}")
     return last
 
 

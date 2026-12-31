@@ -150,6 +150,57 @@ Write-Host "================================================================" -F
 Write-Host "  MeshEmbed Node - installer v2 ($(Get-Date -Format 'u'))" -ForegroundColor Cyan
 Write-Host "================================================================" -ForegroundColor Cyan
 
+# --- WIN-APP-GUARD: Smart App Control is read and said (auditor 01:59:10Z, 01:59:28Z, 02:04:06Z, 02:04:09Z).
+# The value's place: HKLM\SYSTEM\CurrentControlSet\Control\CI\Policy, VerifiedAndReputablePolicyState
+# (0 Off, 1 Enforce, 2 Evaluation: the maker's own App Control page). This installer NEVER writes the value.
+# An UPDATE of a member that works is never stopped: it is the proof that the parts load there; it gets one line.
+$SAC_POLICY_KEY   = 'HKLM:\SYSTEM\CurrentControlSet\Control\CI\Policy'
+$SAC_POLICY_VALUE = 'VerifiedAndReputablePolicyState'
+function Read-AppControlRaw {
+    # $null = the key or the value is not there (word none); 'error' = it cannot be read (word unknown); else the value.
+    try {
+        $item = Get-ItemProperty -Path $SAC_POLICY_KEY -Name $SAC_POLICY_VALUE -ErrorAction Stop
+        return $item.$SAC_POLICY_VALUE
+    } catch [System.Management.Automation.ItemNotFoundException] {
+        return $null
+    } catch [System.Management.Automation.PSArgumentException] {
+        return $null
+    } catch {
+        return 'error'
+    }
+}
+function Get-AppControlWord($raw) {
+    if ($null -eq $raw) { return 'none' }
+    if (($raw -is [string]) -and ($raw -eq 'error')) { return 'unknown' }
+    try { $n = [int]$raw } catch { return 'unknown' }
+    switch ($n) {
+        0 { return 'off' }
+        1 { return 'on' }
+        2 { return 'trying' }
+        default { return 'unknown' }
+    }
+}
+$script:AppControlWord = 'unknown'     # the one word, for the machine's own report: off, on, trying, none, unknown
+function Invoke-AppControlCheck([bool]$isUpdate) {
+    $script:AppControlWord = Get-AppControlWord (Read-AppControlRaw)
+    switch ($script:AppControlWord) {
+        'on' {
+            if ($isUpdate) {
+                Warn "Smart App Control is switched on. This computer works today; if it stops after an update, this may be why."
+            } else {
+                FailWithDiagnostic "Smart App Control is switched on on this computer. It blocks parts of MeshEmbed today, so this computer cannot join yet. Nothing was installed. Please do not switch the protection off for us."
+            }
+        }
+        'trying' {
+            Warn "Windows is still deciding whether to switch Smart App Control on. If it does, this computer may stop working for MeshEmbed."
+        }
+        'unknown' {
+            Warn "The Smart App Control state could not be read; going on."
+        }
+        default { }
+    }
+}
+
 # --- Step 1: Pre-flight -----------------------------------------------
 Step "Pre-flight checks"
 
@@ -174,6 +225,8 @@ $UpgradeOnly = $false
 if (-not $Force -and ((($existingNodeId) -and ($existingApiKey)) -or $existingTask)) {
     $UpgradeOnly = $true
 }
+
+Invoke-AppControlCheck -isUpdate $UpgradeOnly     # before any token is asked for and before any download
 
 # Token format — only required for a FRESH enrollment (never on an upgrade).
 if ($UpgradeOnly) {
@@ -246,7 +299,7 @@ if (-not $pyver -or $pyver -notmatch "3\.(1[0-9]|[2-9]\d)") {
     }
 }
 if (-not $pyver -or $pyver -notmatch "3\.(1[0-9]|[2-9]\d)") {
-    FailWithDiagnostic "Python 3.10+ not found and winget auto-install failed. Use the MSI installer instead (https://meshembed.clusterhive.io/install/msi) or install Python manually then re-run."
+    FailWithDiagnostic "Python 3.10+ not found and winget auto-install failed. Install Python 3.12 from https://www.python.org/downloads/ (tick 'Add python.exe to PATH'), then run this command again."
 }
 $script:state.pythonReady = $true
 Ok "$pyver"
@@ -335,7 +388,7 @@ if ($NodePython -ne "python") { Info "Self-update: the daemon runs $NodePython" 
 # were already on, forever, with no error. PACKAGE_SOURCE is kept as an alias so
 # a node still running an older daemon keeps working.
 # Fallback only for a bare `irm | iex` install; OTA passes MESHEMBED_RELEASE_TAG.
-$ReleaseTag = if ($env:MESHEMBED_RELEASE_TAG) { $env:MESHEMBED_RELEASE_TAG } else { "v0.3.95" }
+$ReleaseTag = if ($env:MESHEMBED_RELEASE_TAG) { $env:MESHEMBED_RELEASE_TAG } else { "v0.3.96" }
 $PackageSource = if ($env:MESHEMBED_PACKAGE_URL) {
     $env:MESHEMBED_PACKAGE_URL
 } elseif ($env:MESHEMBED_PACKAGE_SOURCE) {

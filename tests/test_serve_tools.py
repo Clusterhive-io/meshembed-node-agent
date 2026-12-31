@@ -198,7 +198,7 @@ def test_serve_once_uses_tools_only_when_the_router_marks_it(monkeypatch, tmp_pa
         report["rounds"], report["calls"] = 2, 3
         return True, completion("t")
     monkeypatch.setattr(S, "run_with_tools", fake_tools)
-    monkeypatch.setattr(serve_client, "forward", lambda b, sock, timeout=110.0: (True, completion("plain")))
+    monkeypatch.setattr(serve_client, "forward", lambda b, sock, timeout=110.0, opener=None: (True, completion("plain")))
     posts = []
 
     def post(path, js, timeout):
@@ -341,7 +341,7 @@ def test_serve_once_passes_a_tool_subset(monkeypatch, tmp_path):
         report["rounds"], report["calls"] = 0, 0
         return True, completion("t")
     monkeypatch.setattr(S, "run_with_tools", fake_tools)
-    monkeypatch.setattr(serve_client, "forward", lambda b, sock, timeout=110.0: (True, completion("plain")))
+    monkeypatch.setattr(serve_client, "forward", lambda b, sock, timeout=110.0, opener=None: (True, completion("plain")))
     for spec, want in ((["calc"], ["calc"]), (True, None)):
         serve_client.serve_once(lambda p, j, t: (200, {"req_id": "a" * 32, "model": "m", "body": body(),
                                                          "tools": spec}) if p.endswith("next") else (200, {}),

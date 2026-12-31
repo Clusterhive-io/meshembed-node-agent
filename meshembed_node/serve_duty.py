@@ -33,21 +33,30 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from . import serve_client as SC
+from .serve_platform import (
+    HEALTH_TIMEOUT_S,
+    LAUNCH_PATH_UNIT,
+    LinuxServePlatform,
+    REQUEST,
+    RUNNING,
+    STAGING,
+    _write_request,
+    launcher_running_plan,
+    linux_unit_ok,
+    socket_ok,
+)
 from . import serve_plan as SP
 from . import stage_pace as SPACE
 
 log = logging.getLogger("meshembed.serve_duty")
 
-LAUNCH_PATH_UNIT = Path("/etc/systemd/system/meshembed-serve-launch.path")
-RUNNING = Path("/var/lib/meshembed-serve-launch/running.json")   # F-3: the ROOT launcher's record of what it started
-REQUEST = Path.home() / ".meshembed" / "serve-request"
-STAGING = Path.home() / ".meshembed" / "serve-models"
 MIN_REMAINING_S = 60          # as the launcher: a plan with less left is stopped, never started
 START_BACKOFF_S = 60          # SD-a, daemon side (the launcher enforces its own)
-HEALTH_TIMEOUT_S = 2.0
 IDLE_SLEEP_S = 5.0
 LEFTOVER_STOP_S = 30          # Q-1: with no active plan but a unit the launcher started, a STOP is re-written this often
 RENEW_WAIT_S = 90             # RENEW-1: a renewal the launcher has not taken by then falls back to a normal START
+HANDOVER_POLL_S = 30.0        # RENEWAL-SECOND-ENDS-CHAT: a poll (every ~20 s) must come before the hand-over's own end
+RENEW_SLEEP_S = 1.0           # the loop looks again soon while a hand-over runs (not IDLE_SLEEP_S)
 RENEW_FIELDS = ("node_id", "model_sha", "draft_sha", "ctx", "slots")   # as serve_launch.RENEW_FIELDS
 # SERVE-DISK-1 P1: the staging copy is a transfer buffer; once the launcher has placed (or reused) the model it is dead weight
 STAGED_NAME = re.compile(r"^[0-9a-f]{64}\.gguf$")
@@ -85,6 +94,8 @@ def _launch_result() -> Any:
         return json.loads(LAUNCH_RESULT.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
+
+
 STAGE_REFUSED: Dict[str, str] = {}            # sha -> "disk" when the last stage attempt was refused by G1
 STAGE_PRUNE_EVERY_S = 30      # the staging prune is looked at this often (called from tick(), the duty's own loop thread; never from on_get_job, the daemon's poll path)
 
@@ -100,40 +111,18 @@ class _NoNonces:
 
 
 WIN_MAC_GATE_ENV = "MESHEMBED_SERVE_WIN_MAC"    # WIN-MAC-SERVE PR 1: the per-OS gate, OFF by default (flag off = the old answer)
-_ADMIN_SID_WIN = "S-1-5-32-544"                  # BUILTIN\Administrators (also listed as deny-only in a filtered token)
-
-
-def _win_whoami_path() -> str:
-    """whoami.exe under the SYSTEM directory from GetSystemDirectoryW (never the daemon's environment or PATH).
-    On a non-Windows host there is no such call: the error is raised and the caller fails closed."""
-    import ctypes
-    buf = ctypes.create_unicode_buffer(260)
-    n = ctypes.windll.kernel32.GetSystemDirectoryW(buf, 260)  # type: ignore[attr-defined]
-    if not n or n >= 260:
-        raise OSError("GetSystemDirectoryW failed")
-    return os.path.join(buf.value, "whoami.exe")      # GetSystemDirectoryW already returns the System32 directory
 
 
 def daemon_is_admin(platform: str) -> bool:
-    """W6 (WIN-MAC-SERVE rev 3): True when the daemon's account is admin OR cannot be verified (fail closed).
-    Windows: the token's groups list the Administrators SID (a filtered admin token still lists it). macOS: uid 0, or the
-    'admin' group among this process's groups. Any error counts as admin."""
+    """W6 (WIN-MAC-SERVE rev 3) with the ruling of 12-27 (Q2): True when the administrator rights are SWITCHED ON in this process, or
+    cannot be verified (fail closed). Windows: admin_token reads the process's own token (Administrators enabled, or a High integrity
+    level); a person who is an administrator but runs with a filtered token (the usual single-account computer under UAC) is NOT
+    refused. Membership in the group alone is not the test (auditor-3 02:22:54Z, 1). macOS: uid 0, or the 'admin' group among this
+    process's groups. Any error counts as admin."""
     if platform.startswith("win"):
-        try:
-            import csv
-            import io
-            import subprocess
-            exe = _win_whoami_path()
-            done = subprocess.run([exe, "/groups", "/fo", "csv", "/nh"], capture_output=True, text=True,
-                                  encoding="utf-8", errors="replace", timeout=10, check=False)
-            if done.returncode != 0:
-                return True                                    # a failed run is unverified, never non-admin (P3)
-            rows = [r for r in csv.reader(io.StringIO(done.stdout)) if len(r) >= 4]
-        except Exception:
-            return True
-        if not any(len(r) >= 4 and r[2].startswith("S-1-") for r in rows):
-            return True                                        # blank or unparseable output is unverified (P3)
-        return any(_ADMIN_SID_WIN in r for r in rows)          # an exact CSV field, never a substring of the output
+        from . import admin_token as AT
+        code = AT.check(platform)                  # OK, or one of the three that count as admin; COULD_NOT_CHECK is fail closed
+        return code != AT.OK
     if platform == "darwin":
         try:
             import grp
@@ -153,53 +142,19 @@ def why_off(env: Dict[str, str], platform: str = sys.platform, unit: Path = LAUN
         if daemon_is_admin(platform):
             return "daemon_admin_or_unverified"
         return "serve_launcher_not_built"
-    try:
-        st = unit.lstat()
-        if st.st_uid != 0 or not unit.is_file() or unit.is_symlink():
-            return "serve_not_installed"
-    except OSError:
+    if not linux_unit_ok(unit):
         return "serve_not_installed"
     if env.get("MESHEMBED_SERVE", "0") != "1":
         return "serve_off"
     return None
 
 
-def _write_request(path: Path, text: str) -> None:
-    """0600, owned by us, no symlink followed (as serve_client.request_stop)."""
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
-    try:
-        os.write(fd, text.encode())
-    finally:
-        os.close(fd)
 
-
-def launcher_running_plan(path: Path = RUNNING) -> Optional[str]:
-    """F-3b: the plan the root launcher last STARTED (null after a stop, or once its unit stopped by itself).
-    Unreadable or malformed -> None (= not known to run: never ready on it)."""
-    try:
-        d = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-    pid = d.get("plan_id") if isinstance(d, dict) else None
-    return pid if isinstance(pid, str) and pid else None
 
 
 def _spawn(fn: Callable[[], None]) -> None:
     threading.Thread(target=fn, name="serve-stage", daemon=True).start()
 
-
-def socket_ok(sock: Path = SC.SOCKET, timeout: float = HEALTH_TIMEOUT_S) -> bool:
-    """The unit answers its health route on the Unix socket (llama-server GET /health -> 200)."""
-    try:
-        conn = SC._UnixHTTPConnection(str(sock), timeout)
-        try:
-            conn.request("GET", "/health")
-            return conn.getresponse().status == 200
-        finally:
-            conn.close()
-    except (OSError, Exception):
-        return False
 
 
 class ServeDuty:
@@ -211,15 +166,18 @@ class ServeDuty:
                  request: Path = REQUEST, sock: Path = SC.SOCKET, clock: Callable[[], float] = time.time,
                  health: Optional[Callable[[], bool]] = None, trusted: Optional[Dict[str, str]] = None,
                  serve_once: Callable[..., str] = SC.serve_once,
-                 running_plan: Callable[[], Optional[str]] = launcher_running_plan,
+                 running_plan: Optional[Callable[[], Optional[str]]] = None,
                  spawn: Callable[[Callable[[], None]], None] = _spawn,
                  split_plan: Optional[Callable[[], Optional[Dict[str, Any]]]] = None,
                  split_running: Optional[Callable[[], Optional[str]]] = None,
-                 stage_running: Optional[Callable[[str], bool]] = None, staging: Optional[Path] = None):
+                 stage_running: Optional[Callable[[str], bool]] = None, staging: Optional[Path] = None,
+                 platform: Optional[Any] = None):
         self.node_id, self.post = node_id, post
+        self.platform = platform if platform is not None else LinuxServePlatform(sock=sock, request=request)   # S-1
         self.staging_dir = staging        # P1 prunes ONLY a directory the caller names (a test never touches the real home)
         self._plan_shas: Dict[str, Tuple[str, Optional[str]]] = {}   # plan_id -> (model_sha, draft_sha) of the last intake
-        self.running_plan, self.spawn = running_plan, spawn
+        self.running_plan = running_plan if running_plan is not None else self.platform.running
+        self.spawn = spawn
         # the daemon-side head (SPLIT-SERVE, auditor 2026-11-02 21:13:50Z): a serve split plan handed to the SPLIT
         # launcher (split_handoff verified it); what runs comes ONLY from that launcher's root-written records
         from . import split_handoff as _SH
@@ -229,7 +187,7 @@ class ServeDuty:
         self._split_serving: Dict[str, Any] = {"running": False}   # serve_once never writes a serve-launch STOP for it
         self.gate, self.paused, self.stage, self.model_id_for = gate, paused, stage, model_id_for
         self.request, self.sock, self.clock = request, sock, clock
-        self.health = health or (lambda: socket_ok(sock))
+        self.health = health or self.platform.health
         self.trusted, self.serve_once = trusted, serve_once
         self._lock = threading.Lock()
         self._active: Optional[Dict[str, Any]] = None      # {"plan": body, "envelope": env, "model_id": str}
@@ -243,6 +201,8 @@ class ServeDuty:
         self._staging_plan: Optional[str] = None            # the plan whose model is being staged
         self._leftover_at: Optional[float] = None           # Q-1: when a STOP for a leftover unit was last written
         self._renew_at: Optional[float] = None              # RENEW-1: when a RENEW request was written (None = none)
+        self._renew_from: Optional[str] = None              # RENEWAL-SECOND-ENDS-CHAT: the plan a renewal comes FROM
+        self._handover_until: Optional[float] = None        # RENEWAL-SECOND-ENDS-CHAT: until when that plan is not foreign
         self._prune_at = 0.0                                # P1: when the staging prune last looked
 
     # --- staging off the poll path (F-2) ---------------------------------------------------------------------------
@@ -395,7 +355,8 @@ class ServeDuty:
 
     # --- stopping (P3-4) -------------------------------------------------------------------------------------------
     def _stop(self, reason: str) -> None:
-        SC.request_stop(reason, self.request)
+        self._renew_at, self._renew_from, self._handover_until = None, None, None   # a stop ends any hand-over
+        self.platform.stop(reason)
         self._serving["running"] = False
         if self._active is not None:
             self._stopped_plan = self._active["plan"]["plan_id"]
@@ -455,19 +416,29 @@ class ServeDuty:
                         self._stop("plan_revoked")          # (b): absent = revoked, also when the key is missing
                         return
                     body, env = ren
-                    _write_request(self.request, json.dumps({"action": "renew", "plan": env}))
+                    asked = self.platform.renew(env)
                     self._active = {"plan": body, "envelope": env, "model_id": self._active["model_id"]}
-                    self._renew_at = now
-                    log.warning("serve_duty.renew plan=%s from=%s", body["plan_id"], act["plan_id"])
+                    self._renew_at, self._renew_from = now, act["plan_id"]
+                    self._handover_until = now + RENEW_WAIT_S + HANDOVER_POLL_S
+                    if asked:
+                        log.warning("serve_duty.renew plan=%s from=%s", body["plan_id"], act["plan_id"])
+                    else:
+                        # the system cannot renew in place: a normal START of the renewed plan, now (not after RENEW_WAIT_S)
+                        self.platform.start(env)
+                        self._renew_at, self._renew_from, self._started_at = None, act["plan_id"], now
+                        self._handover_until = now + RENEW_WAIT_S
+                        log.warning("serve_duty.renew_not_asked_start plan=%s", body["plan_id"])
                 elif act["expires_at"] - now < MIN_REMAINING_S:
                     self._stop("plan_expired")
                 elif self._renew_at is not None:
                     if self.running_plan() == act["plan_id"]:
-                        self._renew_at = None                # the launcher took it: nothing restarted
+                        self._renew_at, self._renew_from, self._handover_until = None, None, None  # the launcher took it
                     elif now - self._renew_at >= RENEW_WAIT_S:
-                        # the launcher refused (fields, unit or record differ): a normal START of the same plan
-                        _write_request(self.request, json.dumps({"action": "start", "plan": self._active["envelope"]}))
-                        self._renew_at, self._started_at = None, now
+                        # the launcher refused (fields, unit or record differ): a normal START of the same plan; its own
+                        # limit begins anew (RENEWAL-SECOND-ENDS-CHAT: the launcher's record may still be the old plan)
+                        self.platform.start(self._active["envelope"])
+                        self._renew_at, self._started_at = None, now      # once: never a second fallback START
+                        self._handover_until = now + RENEW_WAIT_S
                         log.warning("serve_duty.renew_fallback_start plan=%s", act["plan_id"])
                 return
             blocked = self._blocked()
@@ -496,7 +467,7 @@ class ServeDuty:
                     self._staging_plan = None
                     continue
                 self._staging_plan = None
-                _write_request(self.request, json.dumps({"action": "start", "plan": env}))
+                self.platform.start(env)
                 self._active = {"plan": body, "envelope": env, "model_id": mid}
                 self._started_at = now
                 self._serving["running"] = True
@@ -533,6 +504,8 @@ class ServeDuty:
             out["reason"] = "plan_expired"
         elif self._blocked():
             out["reason"] = self._blocked()
+        elif self._renewing_from(running):
+            out["reason"], out["running_plan_id"] = "unit_not_answering", None   # RENEWAL-SECOND-ENDS-CHAT: loading
         elif running is not None and running != pid:
             out["reason"] = "unit_plan_mismatch"            # F-3b (R3): the launcher runs ANOTHER plan
         elif running is None or not self.health():
@@ -545,8 +518,13 @@ class ServeDuty:
 
     # --- REFUSE-REPORT: the launcher's refusal of our plan, reported at the FIRST refusal (no second start: the plan's
     # nonce is taken at the launcher's verification, so a repeat start of the same plan is refused as replayed)
+    def _opener(self) -> Dict[str, Any]:
+        """The platform's hooks for serve_once, the same for every system: the connection to the server, and the stop of a
+        yield. (The test fakes of serve_once take **kw.)"""
+        return {"opener": self.platform.connect, "stopper": self.platform.stop}
+
     def _refused_reason(self, pid: str) -> Optional[str]:
-        got = refusal_of(_launch_result(), pid)
+        got = refusal_of(self.platform.last_result(), pid)
         return got[0] if got else None
 
     # --- a serve split plan (the daemon-side head) ---------------------------------------------------------------------
@@ -597,7 +575,7 @@ class ServeDuty:
         # NEVER a serve-launch request for a split plan: its own serving dict starts not-running, so a yield writes no
         # STOP (the split launcher owns the units; a gate releases the plan through head 5)
         self._split_serving["running"] = False
-        return self.serve_once(self.post, self.node_id, [mid], decide=decide, sock=self.sock, stop_path=self.request,
+        return self.serve_once(self.post, self.node_id, [mid], decide=decide, sock=self.sock, stop_path=self.request, **self._opener(),
                                serving=self._split_serving)
 
     # --- the poll loop (one thread) --------------------------------------------------------------------------------
@@ -620,18 +598,30 @@ class ServeDuty:
             if self.running_plan() is not None:
                 now = self.clock()
                 if self._leftover_at is None or now - self._leftover_at >= LEFTOVER_STOP_S:
-                    SC.request_stop("stopping_leftover", self.request)
+                    self.platform.stop("stopping_leftover")
                     self._leftover_at = now
                     log.warning("serve_duty.stop reason=stopping_leftover")
                 return "stopping_leftover"
             self._leftover_at = None
             return self._split_tick()
         running = self.running_plan()
+        if running is not None and running == act["plan"]["plan_id"] and self._handover_until is not None:
+            with self._lock:                                # the launcher records the new plan: the hand-over is over
+                if self._active is act:
+                    self._renew_at, self._renew_from, self._handover_until = None, None, None
+        if self._renewing_from(running):
+            return "renewing"                               # RENEWAL-SECOND-ENDS-CHAT: the launcher still on the plan we renew from
         if running is not None and running != act["plan"]["plan_id"]:
             with self._lock:
-                if self._active is act:
+                # one more look inside the lock: the launcher may have switched since the read above (auditor-3 07:15:21Z)
+                again = self.running_plan()
+                if self._active is act and again is not None and again != act["plan"]["plan_id"] \
+                        and not self._renewing_from(again):
                     self._stop("unit_plan_mismatch")        # F-3b: never serve a plan that is not ours
-            return "stopped:unit_plan_mismatch"
+                    return "stopped:unit_plan_mismatch"
+                # the launcher switched between the two reads (auditor-3 07:16:39Z, auditor MAIN 07:16:46Z): no stop; a hand-over
+                # answer, so the loop looks again soon
+                return "renewing"
         if running is None or not self.health():
             return "unit_not_answering"
         def decide() -> Tuple[bool, str]:
@@ -639,7 +629,7 @@ class ServeDuty:
             return r is None, r or "ok"
 
         out = self.serve_once(self.post, self.node_id, [act["model_id"]], decide=decide, sock=self.sock,
-                              stop_path=self.request, serving=self._serving)
+                              stop_path=self.request, serving=self._serving, **self._opener())
         if out.startswith("yield:"):
             with self._lock:
                 if self._active is not None:
@@ -647,6 +637,13 @@ class ServeDuty:
                 self._active = None
                 self._reason = out.split(":", 1)[1]
         return out
+
+    def _renewing_from(self, running: Optional[str]) -> bool:
+        """RENEWAL-SECOND-ENDS-CHAT (auditor-3 07:11:08Z): a renewal in place is answered by the root launcher about 1.3 s
+        later. While it still records exactly the plan the renewal comes FROM, and the renewal's own limit (RENEW_WAIT_S) is
+        not over, the hand-over is not a foreign plan. After the limit: as today."""
+        return (self._renew_from is not None and self._handover_until is not None and running == self._renew_from
+                and self.clock() < self._handover_until)
 
     def loading_plan(self) -> Optional[str]:
         """OWNER-MEM (auditor-3 20:41:51Z, 23:02:37Z; developer 2026-12-26/27): the id of the plan whose load is ours right now,
@@ -692,7 +689,9 @@ class ServeDuty:
             except Exception as exc:                        # never takes the daemon down
                 log.warning("serve_duty.error %s", type(exc).__name__)
                 out = "error"
-            if out in ("no_plan", "unit_not_answering", "error", "idle", "stopping_leftover") or out.startswith("stopped:"):
+            if out == "renewing":
+                stop_event.wait(RENEW_SLEEP_S)                  # a hand-over: look again soon
+            elif out in ("no_plan", "unit_not_answering", "error", "idle", "stopping_leftover") or out.startswith("stopped:"):
                 stop_event.wait(IDLE_SLEEP_S)
         self.stop()
 

@@ -423,6 +423,7 @@ _node_unit_layout() {   # prints "user home" of a hardened meshembed-node.servic
 refresh_owned_units_from_unit() {
     local l u h v sd nidf=/etc/meshembed-node/node-id
     sd="$(_systemd_dir)"
+    install_needrestart_rule     # the rule does not depend on the layout: before the early return below (auditor MAIN 04:00:46Z, 1a)
     if [ "${MESHEMBED_INSTALLER_TEST_MODE:-}" = 1 ] && [ -n "${MESHEMBED_NODE_ID_FILE_OVERRIDE:-}" ]; then nidf="$MESHEMBED_NODE_ID_FILE_OVERRIDE"; fi
     l="$(_node_unit_layout)"
     if [ -z "$l" ]; then units_note limits skipped:layout_not_recognised; return 0; fi
@@ -592,7 +593,7 @@ fi
 # OTA passes MESHEMBED_RELEASE_TAG explicitly (see worker._perform_self_update),
 # because a stale literal here silently broke every self-update: the post-install
 # guard below compared the freshly-installed version against THIS value.
-RELEASE_TAG="${MESHEMBED_RELEASE_TAG:-v0.3.95}"
+RELEASE_TAG="${MESHEMBED_RELEASE_TAG:-v0.3.96}"
 REPO="Clusterhive-io/meshembed-node-agent"
 PACKAGE_URL="${MESHEMBED_PACKAGE_URL:-https://github.com/${REPO}/archive/refs/tags/${RELEASE_TAG}.tar.gz}"
 
@@ -1594,6 +1595,32 @@ _limits_disabled_marker() {   # IOCAP-UPG: where a root opt-out of the limits ap
     if [ "${MESHEMBED_INSTALLER_TEST_MODE:-}" = 1 ] && [ -n "${MESHEMBED_LIMITS_MARKER_OVERRIDE:-}" ]; then
         printf '%s' "$MESHEMBED_LIMITS_MARKER_OVERRIDE"; else printf '%s' /etc/meshembed-node/limits-disabled; fi
 }
+# NEEDRESTART-RULE (auditor MAIN 03:42:26Z; the rule of developer's draft, sum d6963490717b): the system's own tool must not
+# restart our units by itself (the node restarts itself, #705; the chat runs with it; the split units end with their plan).
+# Root only; only where needrestart's folder exists; the file is checked with perl before it takes the place; mode 0644.
+install_needrestart_rule() {
+    # test mode may point the folder and the temporary file elsewhere (the tests run as a user, not root)
+    if [ "${MESHEMBED_INSTALLER_TEST_MODE:-}" != 1 ]; then [ "$(id -u)" -eq 0 ] || return 0; fi
+    local dir=/etc/needrestart/conf.d tmp=/etc/needrestart/.90-meshembed.conf.new
+    if [ "${MESHEMBED_INSTALLER_TEST_MODE:-}" = 1 ]; then
+        dir="${MESHEMBED_NEEDRESTART_DIR:-$dir}"; tmp="${MESHEMBED_NEEDRESTART_TMP:-$tmp}"
+    fi
+    if [ ! -d "$dir" ]; then units_note needrestart_rule no_folder; return 0; fi
+    # every failure ends in the tagged line, never in the installer's exit (set -e): the write sits inside the test
+    if { cat > "$tmp" <<'NRRULE'
+# MeshEmbed: the node restarts itself (#705), the chat runs with it, and the split units end with their plan (six hours at most).
+$nrconf{override_rc}{qr(^meshembed-(node|serve|serve-nodraft|di-serve-coord|di-serve-probe|di-engine|di-stage)\.service$)} = 0;
+1;
+NRRULE
+       } 2>/dev/null && perl -c "$tmp" >/dev/null 2>&1 && chmod 0644 "$tmp" && mv -f "$tmp" "$dir/90-meshembed.conf"; then
+        units_note needrestart_rule written
+    else
+        rm -f "$tmp" 2>/dev/null || true
+        units_note needrestart_rule failed
+        warn "needrestart rule not installed (the file could not be written or did not pass perl -c)"
+    fi
+}
+
 install_limits_units() {
     local u="$1" h="$2" v="$3" d mk
     [ "$(id -u)" -eq 0 ] && [ "$(uname -s)" = Linux ] || return 0
@@ -2143,6 +2170,7 @@ EOF
         install_agent_host_units "$SVC_USER" "$SVC_HOME"
         install_serve_units "$SVC_USER" "$SVC_HOME" "$(dirname "$(dirname "$VENV_PY")")" "$NODE_ID"
         install_limits_units "$SVC_USER" "$SVC_HOME" "$(dirname "$(dirname "$VENV_PY")")"
+        install_needrestart_rule
         apply_opt_in_flags "$_env_before" "$SVC_HOME/.meshembed/.env"
     elif sudo -n true 2>/dev/null; then
         # Passwordless sudo. The UPGRADE path has used this for a long time; the

@@ -149,6 +149,10 @@ def test_the_launcher_text_is_unchanged_by_the_move():
 # ---- SU-1 (auditor 2026-11-16T11:40:59Z): the opt-in lines are never appended by ROOT through a path the node user controls ----------------
 import getpass
 import os
+import pytest
+
+pytestmark = pytest.mark.unit
+
 
 
 def _append(tmp_path, home, user=None, key="MESHEMBED_ENABLE_SPLIT", foreign=""):

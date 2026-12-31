@@ -7,6 +7,9 @@ import pytest
 
 from meshembed_node import runtime_stash as RS
 
+pytestmark = pytest.mark.unit
+
+
 ROOT = Path(__file__).resolve().parents[1]
 
 STASH_NAMES = ["~lama_cpp", "~llama_cpp", "~ama_cpp", "~ma_cpp", "~a_cpp", "~_cpp", "~~lama_cpp",

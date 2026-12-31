@@ -281,7 +281,7 @@ def test_f3_opt_out_earlier_user_layout_exits_print_their_reason(tmp_path):
 def test_f3_the_refresh_caller_tags_a_missing_layout(tmp_path):
     sd = tmp_path / "sd"; sd.mkdir()
     (sd / "meshembed-node.service").write_text("[Service]\nUser=root\n")               # not a hardened node
-    p = _bash('VENV_PY=/opt/meshembed-node/.venv/bin/python\n' + _fn("_systemd_dir") + _fn("_node_unit_layout")
+    p = _bash('VENV_PY=/opt/meshembed-node/.venv/bin/python\ninstall_needrestart_rule(){ echo RULE; }\n' + _fn("_systemd_dir") + _fn("_node_unit_layout")
               + _fn("refresh_owned_units_from_unit") + "refresh_owned_units_from_unit\necho CONTINUES\n",
               {"MESHEMBED_SYSTEMD_DIR_OVERRIDE": str(sd)})
     assert "MESHEMBED_UNITS limits skipped:layout_not_recognised" in p.stdout and p.stdout.endswith("CONTINUES\n")

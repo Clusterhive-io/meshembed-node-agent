@@ -17,7 +17,7 @@ from typing import Callable, Optional, Tuple
 
 from . import membudget
 from . import own_load as _own_load
-from .owner_memory import GAP_S, OwnerMemoryRule, reserve_mb
+from .owner_memory import GAP_S, OwnerMemoryRule, pressure_counts, reserve_mb
 
 MIB = 1024.0 * 1024.0
 
@@ -168,7 +168,8 @@ def tick(now: float, reader: Callable[[], Tuple[float, Optional[float], bool]], 
         # level 2 (auditor-3 18:27:44Z, point 3): three reads running under three quarters of the reserve, counted from the
         # act on, or one read under half of it; a single dip does not send the chat away
         pending = _own_load.pending_any(now)  # our loads (model, batch, plan): five minutes at most, each on its own start
-        under = avail < LEVEL2_FRACTION * line or rule.pressure_now(pressure, swap_out)   # the same two tests as the act
+        # the same two tests as the act: the free figure, or THE pressure that counts (pressure, swapping, under twice the reserve)
+        under = avail < LEVEL2_FRACTION * line or pressure_counts(avail, line, pressure, swap_out)
         with _lock:
             if pending:
                 _state["run"] = 0                  # auditor-3 20:32:08Z, point 3: reads before the load do not count after it

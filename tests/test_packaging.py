@@ -9,6 +9,7 @@ rather than trusting the config line.
 from __future__ import annotations
 
 import glob
+import os
 import pathlib
 import subprocess
 import sys
@@ -47,7 +48,10 @@ def test_the_built_wheel_contains_every_data_file_the_daemon_opens(tmp_path):
         capture_output=True, text=True, timeout=300,
     )
     if r.returncode != 0:
-        pytest.skip(f"wheel build unavailable here: {r.stderr[-200:]}")
+        msg = f"wheel build unavailable here: {r.stderr[-200:]}"
+        if os.environ.get("MESHEMBED_WHEEL_BUILD_REQUIRED") == "1":   # CI sets it: a failed build is a failure, never a skip
+            pytest.fail("MESHEMBED_WHEEL_BUILD_REQUIRED=1: " + msg)
+        pytest.skip(msg)
     whl = glob.glob(str(tmp_path / "*.whl"))[0]
     names = set(zipfile.ZipFile(whl).namelist())
     assert "meshembed_node/llm_catalog.json" in names, sorted(

@@ -154,6 +154,17 @@ def needs_read(path: Path, manifest: dict) -> bool:
     return not (entry is not None and _trusted(st.st_ctime_ns, entry[1]) and len(entry[0]) == len(manifest["blocks"]))
 
 
+def forget_path(path: Path) -> int:
+    """The verified-block memory of this file is thrown away (a wrong sum of the model): the next verification reads it again.
+    Returns the number of entries dropped. The file is not touched."""
+    real = os.path.realpath(path)
+    with _LOCK:
+        keys = [k for k in _VERIFIED if k[0] == real]
+        for k in keys:
+            del _VERIFIED[k]
+    return len(keys)
+
+
 def verify_file(path: Path, manifest: dict, limiter=None) -> Tuple[bool, int, int]:
     """Verify a file against a manifest block by block, skipping blocks this process already verified for the same
     (path, size, ctime_ns, inode). Returns (ok, blocks_read, blocks_total). Stops at the first wrong block."""

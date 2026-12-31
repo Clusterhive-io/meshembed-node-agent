@@ -332,8 +332,52 @@ def too_hot(limits: Optional[Dict[str, Any]], temp: Optional[float] = None) -> O
 # treated as unmetered, because most nodes cannot tell and the mirror is
 # usually on the LAN.
 
+_NET_CACHE: Dict[str, Any] = {"at": None, "value": None}
+NET_ANSWER_TTL_S = 600          # a metered answer is kept for ten minutes: a PowerShell is not started every second (MAIN 01:22:20Z)
+NET_UNMETERED_TTL_S = 60        # a no or an unknown is kept one minute at most: a change to a metered network must be seen (auditor-3 01:52:00Z)
+
+
+def network_cost_type() -> Optional[str]:
+    """The raw answer of Windows for this connection's cost (Unknown, Unrestricted, Fixed, Variable, or None when there is none or
+    it cannot be asked). Asked in the trial's print too, so that a no can say what Windows named."""
+    import platform, subprocess
+    if platform.system() != "Windows":
+        return None
+    try:
+        ps = ("[Windows.Networking.Connectivity.NetworkInformation,Windows,ContentType=WindowsRuntime]|Out-Null;"
+              "$p=[Windows.Networking.Connectivity.NetworkInformation]::GetInternetConnectionProfile();"
+              "if($p){$c=$p.GetConnectionCost();[string]$c.NetworkCostType}else{'none'}")
+        out = subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True, text=True, timeout=8)
+        v = out.stdout.strip()
+        return v or None
+    except Exception:
+        return None
+
+
+def metered_from_cost(cost: Optional[str]) -> Optional[bool]:
+    """Fixed and Variable are metered; Unrestricted is not; Unknown, no answer and anything else are None (unknown is not metered)."""
+    v = (cost or "").strip().lower()
+    if v in ("fixed", "variable"):
+        return True
+    if v == "unrestricted":
+        return False
+    return None
+
+
 def network_is_metered() -> Optional[bool]:
-    """True/False when the platform can say; None when it cannot."""
+    """True/False when the platform can say; None when it cannot. The answer is kept for NET_ANSWER_TTL_S (MAIN 01:22:20Z, 4)."""
+    import time as _time
+    now = _time.monotonic()
+    if _NET_CACHE["at"] is not None:
+        ttl = NET_ANSWER_TTL_S if _NET_CACHE["value"] is True else NET_UNMETERED_TTL_S
+        if now - _NET_CACHE["at"] < ttl:
+            return _NET_CACHE["value"]
+    value = _network_is_metered_uncached()
+    _NET_CACHE.update(at=now, value=value)
+    return value
+
+
+def _network_is_metered_uncached() -> Optional[bool]:
     import platform, subprocess
     system = platform.system()
     try:
@@ -345,12 +389,7 @@ def network_is_metered() -> Optional[bool]:
                 return any(v.startswith("yes") for v in vals)
             return None
         if system == "Windows":
-            ps = ("[Windows.Networking.Connectivity.NetworkInformation,Windows,ContentType=WindowsRuntime]|Out-Null;"
-                  "$p=[Windows.Networking.Connectivity.NetworkInformation]::GetInternetConnectionProfile();"
-                  "if($p){$c=$p.GetConnectionCost();if($c.NetworkCostType -ne 'Unrestricted'){'metered'}else{'unmetered'}}else{'unknown'}")
-            out = subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True, text=True, timeout=8)
-            v = out.stdout.strip().lower()
-            return True if v == "metered" else False if v == "unmetered" else None
+            return metered_from_cost(network_cost_type())
         return None
     except Exception:
         return None

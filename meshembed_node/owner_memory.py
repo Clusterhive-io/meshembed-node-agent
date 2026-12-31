@@ -19,6 +19,7 @@ GIB_MB = 1024
 DEFAULT_MIN_RESERVE_MB = 1024
 THREE_QUARTERS = 0.75
 HALF = 0.5
+TWICE = 2.0                             # auditor-3 (12-30 14:17:12Z): pressure counts only with free memory under TWICE the reserve
 PRESSURE_MIN = 10.0                     # percent
 RUN = 3                                 # reads running
 GAP_S = 30.0                            # auditor-3 (12-26 13:47:40Z): a gap of more than this between two reads empties the row
@@ -30,6 +31,14 @@ def reserve_mb(owner_reserve_gb: Optional[float]) -> float:
     """The line: the larger of 1 GiB and the owner's reserve_ram_gb (no new setting)."""
     owner = float(owner_reserve_gb or 0) * GIB_MB
     return max(float(DEFAULT_MIN_RESERVE_MB), owner)
+
+
+def pressure_counts(available_mb: float, reserve_mb: float, pressure: Optional[float], swap_out: bool) -> bool:
+    """THE pressure that counts (auditor-3 14:23:15Z): pressure at least PRESSURE_MIN, pages going out, and the free
+    memory under TWICE the reserve. The act, the return and level 2 all ask this one function, so no place can forget
+    the free-memory guard. Pressure from other programs on a machine with plenty free never sends a model away."""
+    return (pressure is not None and pressure >= PRESSURE_MIN and bool(swap_out)
+            and float(available_mb) < TWICE * float(reserve_mb))
 
 
 def wait_after(ends_in_day: int) -> float:
@@ -55,15 +64,18 @@ class OwnerMemoryRule:
             return True
         return False
 
-    def pressure_now(self, pressure: Optional[float], swap_out: bool) -> bool:
-        """The pressure condition of one read (a Mac or a Windows machine, with no figure, is never in it)."""
-        return pressure is not None and pressure >= PRESSURE_MIN and bool(swap_out)
+    def pressure_now(self, available_mb: float, pressure: Optional[float], swap_out: bool) -> bool:
+        """The pressure condition of one read, the one that counts (pressure_counts). A Mac or a Windows machine with
+        no figure is never in it."""
+        return pressure_counts(available_mb, self.reserve_mb, pressure, swap_out)
 
     def _pressure_crossed(self) -> bool:
+        # the pressure way counts only when the free memory is also under TWICE the reserve (auditor-3 14:17:12Z):
+        # pressure from other programs on a host with plenty free never sends a model away
         if not self.pressure_line or len(self._reads) < RUN:
             return False
         last = list(self._reads)[-RUN:]
-        return all(r[2] is not None and r[2] >= PRESSURE_MIN and r[3] for r in last)
+        return all(self.pressure_now(r[1], r[2], r[3]) for r in last)
 
     def observe(self, now: float, available_mb: float, need_mb: float = 0.0,
                 pressure: Optional[float] = None, swap_out: bool = False) -> Optional[str]:
@@ -84,7 +96,9 @@ class OwnerMemoryRule:
             return None
         # acting: the model comes back only after the full reserve plus its need, held for the wait
         # the return asks the pressure too (auditor-3 18:32:04Z): with pressure and swapping still going, the model waits
-        room = float(available_mb) >= self.reserve_mb + float(need_mb) and not self.pressure_now(pressure, swap_out)
+        # the same guard as the act: pressure keeps the model away only while the free memory is under TWICE the reserve
+        pressure_holds = self.pressure_now(float(available_mb), pressure, swap_out)
+        room = float(available_mb) >= self.reserve_mb + float(need_mb) and not pressure_holds
         if not room:
             self._room_since = None
             return None

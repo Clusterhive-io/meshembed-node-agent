@@ -37,7 +37,7 @@ def _reset():
 def _duty(tmp_path, now):
     req = tmp_path / "serve-request.json"
 
-    def serve_once(post, node_id, models, *, decide, sock, stop_path, serving):
+    def serve_once(post, node_id, models, *, decide, sock, stop_path, serving, **_kw):
         ok, why = decide()
         if not ok:
             SDY.SC.request_stop(why, stop_path)

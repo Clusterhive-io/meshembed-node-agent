@@ -14,6 +14,10 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
+import pytest
+
+pytestmark = pytest.mark.unit
+
 
 PKG = Path(__file__).resolve().parents[1] / "meshembed_node"
 # WS-1 (auditor 06:43:11Z): any use of st_mode that is not a file-TYPE test, any owner / group id, getuid / getgid in all their
@@ -36,6 +40,8 @@ CHECK = _Check()
 
 # module -> (why it never runs that check on Windows, a source snippet that must still be present as proof, or "")
 NOT_ON_WINDOWS = {
+    "serve_platform.py": ("linux_unit_ok() asks the owner (st_uid) of the systemd unit: Linux only; the Windows chat does not call "
+                          "this module (win_serve_platform is its adapter)", "st.st_uid == 0 and unit.is_file() and not unit.is_symlink()"),
     "llm.py": ("HASFILE serve_files() returns [] for os.name == 'nt' before any stat (the serve launcher's root-owned models dir is Linux only)",
                'if os.name == "nt":'),
     "pause.py": ("admin_owned() returns None for a win* platform before any stat", 'platform.startswith("win")'),

@@ -19,10 +19,12 @@ embedding stack is already heavy enough).
 """
 from __future__ import annotations
 
+import hmac
 import http.server
 import json
 import logging
 import re
+import secrets
 import socketserver
 import threading
 import urllib.error
@@ -50,7 +52,7 @@ SETUP_HTML = """<!doctype html>
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>MeshEmbed Node — Setup</title>
+<title>ClusterHive: connect this computer</title>
 <style>
   :root {
     color-scheme: light;
@@ -168,12 +170,11 @@ SETUP_HTML = """<!doctype html>
   <header>
     <div class="brand">
       <div class="brand-mark"></div>
-      MeshEmbed Node <small id="version">v0</small>
+      ClusterHive <small id="version">v0</small>
     </div>
-    <h1>Connect this host</h1>
+    <h1>Connect this computer</h1>
     <p class="sub">
-      Paste your invite token below. We'll register this machine with
-      the MeshEmbed control plane and start serving jobs.
+      Paste your invitation below. This computer then joins your account and starts taking work.
     </p>
   </header>
 
@@ -181,7 +182,7 @@ SETUP_HTML = """<!doctype html>
 
   <form id="form" autocomplete="off">
     <label class="field">
-      <span class="label">Invite token</span>
+      <span class="label">Invitation</span>
       <input
         type="text"
         id="token"
@@ -190,16 +191,13 @@ SETUP_HTML = """<!doctype html>
         spellcheck="false"
         autofocus
       />
-      <div class="hint">From your operator dashboard at <span id="backend-hint">/operator</span>.</div>
+      <div class="hint">You get it in the console under Machines, with 'Add a machine'. <span id="backend-hint"></span></div>
     </label>
     <button type="submit" class="primary" id="connect">Connect</button>
     <p class="legal">
-      By connecting, you confirm you're authorized to enroll this
-      hardware on behalf of the account that issued this token, and
-      that the
+      By connecting you confirm that you may add this computer to that
+      account, and that the
       <a id="legal-link" href="https://meshembed.clusterhive.io/legal/tos" target="_blank" rel="noopener">Terms of Service</a>
-      and
-      <a id="privacy-link" href="https://meshembed.clusterhive.io/legal/tos" target="_blank" rel="noopener">Privacy Policy</a>
       apply.
     </p>
   </form>
@@ -212,12 +210,14 @@ SETUP_HTML = """<!doctype html>
   </dl>
 
   <footer>
-    Running on this host only. Window can be closed once connected.
+    This page runs on this computer only. Window can be closed once connected.
   </footer>
 </main>
 
 <script>
   const $ = (id) => document.getElementById(id);
+  // Words from the server are escaped before they go into innerHTML (a word may contain markup).
+  const esc = (v) => String(v).replace(/[&<>"']/g, (c) => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
   const showAlert = (kind, html) => {
     const el = $("alert");
     el.className = "alert " + kind;
@@ -234,20 +234,17 @@ SETUP_HTML = """<!doctype html>
     $("m-fp").textContent = d.machine_fingerprint
       ? d.machine_fingerprint.slice(0, 16) + "…"
       : "—";
-    $("backend-hint").textContent = (d.backend_url || "") + "/operator";
+    $("backend-hint").textContent = d.backend_url || "";
     // Point legal links at whichever backend this daemon talks to.
     if (d.backend_url) {
       const base = d.backend_url.replace(/\\/+$/, "");
       $("legal-link").href = base + "/legal/tos";
-      $("privacy-link").href = base + "/legal/tos";
     }
     if (d.already_configured) {
       $("connect").disabled = true;
       $("token").disabled = true;
       showAlert("success",
-        "<strong>Already configured.</strong> This daemon is already " +
-        "registered as <code>" + (d.node_id || "?") + "</code>. " +
-        "To re-enroll, delete the credentials file and restart.");
+        "<strong>Already connected.</strong> This computer is already connected.");
     }
   }).catch(() => {});
 
@@ -266,8 +263,7 @@ SETUP_HTML = """<!doctype html>
     const token = ($("token").value || "").trim();
     if (!/^[a-f0-9]{64}$/.test(token)) {
       showAlert("error",
-        "Token must be exactly 64 lowercase hex characters (got " +
-        token.length + ").");
+        "This invitation is not complete. Copy it again from the console.");
       return;
     }
 
@@ -284,7 +280,7 @@ SETUP_HTML = """<!doctype html>
     try {
       const r = await fetch("/api/setup", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", "X-Setup-Token": "__SETUP_TOKEN__" },
         body: JSON.stringify({ invite_token: token }),
       });
       const data = await r.json().catch(() => ({}));
@@ -292,24 +288,24 @@ SETUP_HTML = """<!doctype html>
         attempt = 0;
         showAlert("success",
           "<strong>Connected.</strong> Registered as <code>N-" +
-          String(data.node_number || 0).padStart(4, "0") +
-          "</code> on " + (data.backend_url || "") +
-          ". The daemon is starting. You can close this window.");
+          esc(String(data.node_number || 0).padStart(4, "0")) +
+          "</code> on " + esc(data.backend_url || "") +
+          ". It starts working now. You can close this window.");
         $("token").disabled = true;
         $("connect").style.display = "none";
         return;
       }
       attempt += 1;
       const detail = data.detail || ("HTTP " + r.status);
-      let friendly = detail;
-      if (detail === "invite_token_format_invalid") friendly = "Token format invalid — copy it again from the operator dashboard.";
-      else if (detail === "invite_token_not_found") friendly = "Token not recognized — it may have been mistyped.";
-      else if (detail === "invite_token_already_used") friendly = "Token already used — generate a new one from the operator dashboard.";
-      else if (detail === "invite_token_expired") friendly = "Token expired (tokens are valid for 24h) — generate a new one.";
-      else if (detail === "hardware_already_registered_by_another_operator") friendly = "This machine is already registered under a different operator. Contact platform admin.";
-      else if (detail === "rate_limited") friendly = "Too many attempts — slow down and try again in a minute.";
+      let friendly = esc(detail);
+      if (detail === "invite_token_format_invalid") friendly = "This invitation is not complete. Copy it again from the console.";
+      else if (detail === "invite_token_not_found") friendly = "This invitation is not known. It may have been mistyped.";
+      else if (detail === "invite_token_already_used") friendly = "This invitation has been used. Make a new one in the console.";
+      else if (detail === "invite_token_expired") friendly = "This invitation has ended. Make a new one in the console.";
+      else if (detail === "hardware_already_registered_by_another_operator") friendly = "This computer already belongs to another account. Ask the person who gave you your access.";
+      else if (detail === "rate_limited") friendly = "Too many attempts. Try again in a minute.";
       showAlert("error", "<strong>Couldn't connect.</strong> " + friendly +
-        " <span style='opacity:0.7'>(" + detail + ")</span>");
+        " <span style='opacity:0.7'>(" + esc(detail) + ")</span>");
     } catch (err) {
       attempt += 1;
       showAlert("error",
@@ -330,7 +326,24 @@ SETUP_HTML = """<!doctype html>
 # HTTP handler
 # ---------------------------------------------------------------------------
 
+# SETUP-PAGE-FOREIGN-SITE (auditor MAIN 2026-12-27 23:46:13Z, section 3 of G13): while the page waits, a web page open in a browser
+# on this computer must not be able to send an invite. The request must come to the setup address itself (Host and Origin), as
+# JSON, and carry a random word that only the page this server served knows (it is read from the page, which a foreign page
+# cannot read).
+SETUP_TOKEN = secrets.token_urlsafe(24)
+
+
+def _local_hosts() -> set:
+    return {f"127.0.0.1:{SETUP_PORT}", f"localhost:{SETUP_PORT}"}
+
+
+def _local_origins() -> set:
+    return {f"http://127.0.0.1:{SETUP_PORT}", f"http://localhost:{SETUP_PORT}"}
+
+
 class _Handler(http.server.BaseHTTPRequestHandler):
+    # A client that announces a body and sends none holds the one-at-a-time server; 10 s per request ends that.
+    timeout = 10
     # These are filled in by start_setup_server() before binding.
     backend_url: str = ""
     gpu_model: str = ""
@@ -369,9 +382,21 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def _host_ok(self) -> bool:
+        """The request names the setup address itself (rebinding and foreign pages both fail here)."""
+        return (self.headers.get("Host") or "") in _local_hosts()
+
+    def _origin_ok(self) -> bool:
+        """A browser sends Origin on a cross-site request; one that is not the setup address is refused."""
+        origin = self.headers.get("Origin")
+        return origin is None or origin in _local_origins()
+
     def do_GET(self) -> None:  # noqa: N802 — stdlib API
+        if not self._host_ok():
+            self._send_json(403, {"detail": "forbidden_host"})
+            return
         if self.path in ("/", "/setup", "/setup/"):
-            self._send_html(200, SETUP_HTML)
+            self._send_html(200, SETUP_HTML.replace("__SETUP_TOKEN__", SETUP_TOKEN))
             return
         if self.path == "/api/status":
             self._send_json(200, {
@@ -386,8 +411,19 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         self._send_json(404, {"detail": "not_found"})
 
     def do_POST(self) -> None:  # noqa: N802
+        if not self._host_ok() or not self._origin_ok():
+            self._send_json(403, {"detail": "forbidden_origin"})
+            return
         if self.path != "/api/setup":
             self._send_json(404, {"detail": "not_found"})
+            return
+        ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+        if ctype != "application/json":
+            self._send_json(415, {"detail": "unsupported_media_type"})
+            return
+        if not hmac.compare_digest((self.headers.get("X-Setup-Token") or "").encode("utf-8", "replace"),
+                               SETUP_TOKEN.encode("utf-8", "replace")):
+            self._send_json(403, {"detail": "forbidden_token"})
             return
 
         length = int(self.headers.get("Content-Length", "0") or "0")

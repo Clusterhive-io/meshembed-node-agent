@@ -14,17 +14,19 @@ from meshembed_node import serve_duty as SDY
 pytestmark = pytest.mark.unit      # auditor-3 LOW (19:01Z): the node unit tier runs these in its own pinned environment
 
 WIN_ON = {"MESHEMBED_SERVE": "1", SDY.WIN_MAC_GATE_ENV: "1"}
-ADMIN_GROUPS = ('"BUILTIN\\Administrators","Alias","S-1-5-32-544","Enabled group"\n'
-                '"BUILTIN\\Users","Alias","S-1-5-32-545","Enabled group"\n')
-STD_GROUPS = '"BUILTIN\\Users","Alias","S-1-5-32-545","Enabled group"\n'
-DENY_ONLY_ADMIN = '"BUILTIN\\Administrators","Alias","S-1-5-32-544","Group used for deny only"\n'
-SYS32 = "C:\\Windows\\System32\\whoami.exe"
+MEDIUM = 0x2000                                   # SECURITY_MANDATORY_MEDIUM_RID: an ordinary process token
+HIGH = 0x3000                                     # SECURITY_MANDATORY_HIGH_RID
 
 
-def _whoami(stdout):
-    def run(*a, **k):
-        return SimpleNamespace(stdout=stdout, returncode=0)
-    return run
+def _token(monkeypatch, admins, rid=MEDIUM, raises=None):
+    """The process token as admin_token reads it (the ruling of 12-27, Q2): Administrators enabled or not, the integrity RID."""
+    from meshembed_node import admin_token as AT
+
+    def read():
+        if raises is not None:
+            raise raises
+        return admins, rid
+    monkeypatch.setattr(AT, "_read_token", read)
 
 
 def test_flag_off_is_the_old_answer_on_windows_and_macos():
@@ -33,30 +35,40 @@ def test_flag_off_is_the_old_answer_on_windows_and_macos():
     assert SDY.why_off({"MESHEMBED_SERVE": "1", SDY.WIN_MAC_GATE_ENV: "0"}, platform="win32") == "serve_linux_only"
 
 
-def _sys32(monkeypatch):
-    monkeypatch.setattr(SDY, "_win_whoami_path", lambda: SYS32)
-
-
-def test_windows_admin_token_is_refused_by_name(monkeypatch):
-    _sys32(monkeypatch)
-    monkeypatch.setattr(subprocess, "run", _whoami(ADMIN_GROUPS))
+def test_windows_administrator_with_rights_switched_on_is_refused_by_name(monkeypatch):
+    _token(monkeypatch, admins=True)
     assert SDY.why_off(WIN_ON, platform="win32") == "daemon_admin_or_unverified"
 
 
-def test_windows_non_admin_is_still_off_because_the_launcher_is_not_built(monkeypatch):
-    _sys32(monkeypatch)
-    monkeypatch.setattr(subprocess, "run", _whoami(STD_GROUPS))
+def test_windows_high_integrity_without_the_group_is_refused(monkeypatch):
+    _token(monkeypatch, admins=False, rid=HIGH)
+    assert SDY.why_off(WIN_ON, platform="win32") == "daemon_admin_or_unverified"
+
+
+def test_windows_administrator_under_a_filtered_token_is_not_refused(monkeypatch):
+    # the single-account computer under UAC: the person IS in the Administrators group, the process runs filtered (the group is
+    # deny-only, medium integrity). The ruling says the rights switched on are the test, not the membership.
+    _token(monkeypatch, admins=False, rid=MEDIUM)
+    assert SDY.why_off(WIN_ON, platform="win32") == "serve_launcher_not_built"
+
+
+def test_windows_standard_user_is_not_refused(monkeypatch):
+    _token(monkeypatch, admins=False, rid=MEDIUM)
     assert SDY.why_off(WIN_ON, platform="win32") == "serve_launcher_not_built"
 
 
 def test_windows_unverifiable_token_fails_closed(monkeypatch):
-    _sys32(monkeypatch)
-    def boom(*a, **k):
-        raise OSError("whoami missing")
-    monkeypatch.setattr(subprocess, "run", boom)
+    _token(monkeypatch, admins=False, raises=OSError("CheckTokenMembership"))
     assert SDY.why_off(WIN_ON, platform="win32") == "daemon_admin_or_unverified"
-    monkeypatch.setattr(subprocess, "run", _whoami(""))           # empty output: cannot verify -> admin
-    assert SDY.why_off(WIN_ON, platform="win32") == "daemon_admin_or_unverified"
+
+
+def test_windows_the_admin_check_is_the_process_token_not_a_command(monkeypatch):
+    # no whoami, no subprocess: the answer comes from admin_token's read of this process
+    def no_run(*a, **k):
+        raise AssertionError("the admin check must not start a program")
+    monkeypatch.setattr(subprocess, "run", no_run)
+    _token(monkeypatch, admins=False, rid=MEDIUM)
+    assert SDY.why_off(WIN_ON, platform="win32") == "serve_launcher_not_built"
 
 
 MACOS_ADMIN_GID = 80                      # the 'admin' group on macOS
@@ -83,7 +95,7 @@ def test_macos_non_admin_is_still_off_because_the_launcher_is_not_built(monkeypa
 
 
 def test_the_gate_never_starts_a_model_in_this_pr(monkeypatch):
-    monkeypatch.setattr(subprocess, "run", _whoami(STD_GROUPS))
+    _token(monkeypatch, admins=False, rid=MEDIUM)
     for plat in ("win32", "darwin"):
         assert SDY.why_off(WIN_ON, platform=plat) is not None
 
@@ -93,49 +105,3 @@ def test_linux_is_unchanged_with_the_flag_on(tmp_path):
     assert SDY.why_off(WIN_ON, platform="linux", unit=unit) == "serve_not_installed"
 
 
-def test_windows_whoami_is_run_by_an_absolute_system_path_never_a_variable(monkeypatch):
-    seen = []
-    def run(argv, **k):
-        seen.append(argv)
-        return SimpleNamespace(stdout=STD_GROUPS, returncode=0)
-    _sys32(monkeypatch)
-    monkeypatch.setattr(subprocess, "run", run)
-    SDY.why_off(WIN_ON, platform="win32")
-    assert seen and "%" not in seen[0][0] and seen[0][0] == SYS32
-
-
-def test_windows_sid_must_be_an_exact_csv_field_not_a_substring(monkeypatch):
-    _sys32(monkeypatch)
-    monkeypatch.setattr(subprocess, "run", _whoami('"BUILTIN\\Users","Alias","S-1-5-32-5440","x"\n'))
-    assert SDY.why_off(WIN_ON, platform="win32") == "serve_launcher_not_built"
-
-
-def test_windows_deny_only_admin_sid_is_still_admin(monkeypatch):
-    _sys32(monkeypatch)
-    monkeypatch.setattr(subprocess, "run", _whoami(DENY_ONLY_ADMIN))
-    assert SDY.why_off(WIN_ON, platform="win32") == "daemon_admin_or_unverified"
-
-
-def test_windows_path_unresolvable_fails_closed(monkeypatch):
-    def no_path():
-        raise OSError("GetSystemDirectoryW failed")
-    monkeypatch.setattr(SDY, "_win_whoami_path", no_path)
-    assert SDY.why_off(WIN_ON, platform="win32") == "daemon_admin_or_unverified"
-
-
-def test_a_failed_whoami_run_is_unverified_not_non_admin(monkeypatch):
-    _sys32(monkeypatch)
-    monkeypatch.setattr(subprocess, "run", lambda *a, **k: SimpleNamespace(stdout=STD_GROUPS, returncode=1))
-    assert SDY.why_off(WIN_ON, platform="win32") == "daemon_admin_or_unverified"
-
-
-def test_blank_whoami_output_is_unverified_not_non_admin(monkeypatch):
-    _sys32(monkeypatch)
-    monkeypatch.setattr(subprocess, "run", _whoami("\n"))
-    assert SDY.why_off(WIN_ON, platform="win32") == "daemon_admin_or_unverified"
-
-
-def test_garbage_whoami_output_is_unverified_not_non_admin(monkeypatch):
-    _sys32(monkeypatch)
-    monkeypatch.setattr(subprocess, "run", _whoami("garbage\n"))
-    assert SDY.why_off(WIN_ON, platform="win32") == "daemon_admin_or_unverified"

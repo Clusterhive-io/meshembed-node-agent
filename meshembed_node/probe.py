@@ -161,6 +161,15 @@ def _tcp_rtts(ip: str, n: int, timeout: float, port: int = TCP_PORT,
     return out
 
 
+# N-G20 (auditor-3 00:15:17Z): a good round says in the node's own log how many peers answered and by which method (icmp or
+# tcp), and never an address. The method of the last measured number is kept here; no column, no migration.
+_LAST_METHOD = "none"
+
+
+def note_good_round(peers: int, method: str) -> None:
+    log.info("probe round ok peers=%d method=%s", peers, method)
+
+
 def measure(ip: str, *, pings: int = PINGS, timeout: float = TIMEOUT_S,
             icmp_socket: Callable[[], Optional[socket.socket]] = _icmp_socket,
             alive: Optional[Callable[[], bool]] = None) -> Optional[float]:
@@ -179,6 +188,8 @@ def measure(ip: str, *, pings: int = PINGS, timeout: float = TIMEOUT_S,
     if not rtts:
         log.info("probe: no RTT to %s (%s)", ip, method)
         return None
+    global _LAST_METHOD
+    _LAST_METHOD = method
     return round(max(statistics.median(rtts), 0.001), 3)
 
 
@@ -246,6 +257,7 @@ def run_lan_once(body: Dict[str, Any], post: Callable[[str, dict], dict], my_nod
     if not results:
         return 0
     resp = post("/node_probe_report", {"node_id": my_node_id, "plan_id": body["plan_id"], "results": results})
+    note_good_round(len(results), "icmp")
     return int((resp or {}).get("stored", 0))
 
 
@@ -402,6 +414,7 @@ def run_once(post: Callable[[str, dict], dict], my_node_id: str, *,
     if results:
         resp = post("/node_probe_report", {"node_id": my_node_id, "plan_id": body["plan_id"], "results": results})
         stored = int((resp or {}).get("stored", 0))
+        note_good_round(len(results), _LAST_METHOD)
     if overlay_alive is None or not pending:
         return stored
     deadline = t_win + max(0.0, WINDOW_S - max(0.0, wall() - start))   # the retries stay inside the shared window (WINDOW_S from its start)
@@ -412,6 +425,7 @@ def run_once(post: Callable[[str, dict], dict], my_node_id: str, *,
         try:
             resp = post("/node_probe_report", {"node_id": my_node_id, "plan_id": body["plan_id"], "results": more})
             stored += int((resp or {}).get("stored", 0))
+            note_good_round(len(more), _LAST_METHOD)          # N-G20: a round whose peers answer only at the retry says so too
         except Exception as exc:                              # a 409 or any error on report 2: logged, never retried
             log.warning("probe: the second report for plan %s failed (%s)", body["plan_id"], exc)
     return stored
@@ -445,6 +459,38 @@ def overlay_cycle(post: Callable[[str, dict], dict], my_node_id: str, *, hand=No
         return None
 
 
+# N-G19 (auditor-3 23:16:22Z): a failed probe round is seen. A warning carries the TYPE of the error, never its text; the same
+# type again is logged at most once an hour; a backend without the split part (404) stays at debug, as it is normal there.
+_WARNED_AT: Dict[str, float] = {}
+WARN_EVERY_S = 3600.0
+
+
+def _status_of(exc: BaseException) -> Optional[int]:
+    """The HTTP status of a failed request: requests.HTTPError carries its Response (as _overlay_fetch reads it)."""
+    code = getattr(getattr(exc, "response", None), "status_code", None)
+    return code if isinstance(code, int) else None
+
+
+def _is_backend_without_split(exc: BaseException) -> bool:
+    return _status_of(exc) == 404
+
+
+def report_cycle_failure(exc: BaseException, now: Optional[float] = None) -> None:
+    if _is_backend_without_split(exc):
+        log.debug("probe cycle: backend without the split part (404)")
+        return
+    name = type(exc).__name__
+    status = _status_of(exc)
+    key = f"{name} {status}"                    # a 401 does not hide a 500 for an hour: the status is part of the key
+    t = time.monotonic() if now is None else now
+    last = _WARNED_AT.get(key)
+    if last is not None and t - last < WARN_EVERY_S:
+        log.debug("probe cycle failed again (%s), warning suppressed for an hour", key)
+        return
+    _WARNED_AT[key] = t
+    log.warning("probe cycle failed: type=%s status=%s", name, status)
+
+
 def loop(post: Callable[[str, dict], dict], my_node_id: str, stop, *, clock: Callable[[], float] = time.monotonic,
          post_dated: Callable[[str, dict], Any]) -> None:              # REQUIRED (auditor 05:08:46Z): no default, no unchecked daemon path
     """Daemon thread body (only started when enabled()). `stop` is a threading.Event. The wait is anchored on the cycle START
@@ -458,5 +504,5 @@ def loop(post: Callable[[str, dict], dict], my_node_id: str, stop, *, clock: Cal
                      post_dated=post_dated)
             overlay_cycle(post, my_node_id)
         except Exception as exc:          # 404 = backend without split; anything else: retry later
-            log.debug("probe cycle failed: %s", exc)
+            report_cycle_failure(exc)
         wait = max(0.0, INTERVAL_S - (clock() - t0))

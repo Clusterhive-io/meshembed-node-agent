@@ -410,6 +410,10 @@ def main() -> None:
     p_mt = sub.add_parser("maintenance", help="Inspect / repair this installation without calling pip or uv by hand")
     p_mt.add_argument("action", choices=["status", "llm-disable", "llm-enable", "repair-venv"])
     p_mt.add_argument("--json", action="store_true", help="status as JSON")
+    # remove-serve (developer2, 2026-12-30): the serve side of the Windows chat; the plan by default, --yes removes
+    p_rs = sub.add_parser("remove-serve", help="Remove the serve side of the Windows chat (the plan by default; --yes removes)")
+    p_rs.add_argument("--yes", action="store_true", help="remove (without it: the plan and the looks only)")
+    p_rs.add_argument("--look", action="store_true", help="print the agent's, the server's and the profile's state; changes nothing")
 
     # selfcheck (v0.3.80 D-4): the installers' import-and-start-guard check of the installed package
     sub.add_parser("selfcheck", help="Check that this installation can start (imports + start guards; no network)")
@@ -423,6 +427,10 @@ def main() -> None:
     if args.command == "maintenance":
         from .maintenance import main as _maintenance
         sys.exit(_maintenance(args.action, as_json=args.json))
+
+    if args.command == "remove-serve":
+        from .win_serve_remove_cli import main as _remove_serve
+        sys.exit(_remove_serve((["--look"] if args.look else []) + (["--yes"] if args.yes else [])))
 
     if args.command == "register":
         _cmd_register(args)

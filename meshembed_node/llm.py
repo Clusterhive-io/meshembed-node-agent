@@ -106,6 +106,24 @@ def _record_fetch_error(spec, error: str) -> None:
                          "at": int(time.time())}
 
 
+_METERED_SAID: Dict[str, bool] = {}
+_METERED_UNTIL: Dict[str, float] = {}
+METERED_TRY_EVERY_S = 60.0
+
+
+def clear_last_fetch_error(model_id: Optional[str] = None) -> None:
+    """A new stage takes back the last refusal's word of THE MODEL BEING STAGED (auditor-3 01:23:21Z, 2; 01:52:00Z): a record of another
+    model (a batch model whose download really failed) is not touched."""
+    global _LAST_FETCH_ERROR
+    if model_id is None or (_LAST_FETCH_ERROR and _LAST_FETCH_ERROR.get("model_id") == model_id):
+        _LAST_FETCH_ERROR = None
+
+
+def last_fetch_error() -> Optional[Dict[str, Any]]:
+    """The last fetch refusal of the model code, as its word (model_id, error, at), or None."""
+    return dict(_LAST_FETCH_ERROR) if _LAST_FETCH_ERROR else None
+
+
 def _source_url(spec) -> Optional[str]:
     """Where to fetch this model from: the mirror when set, else upstream."""
     if MIRROR:
@@ -595,6 +613,13 @@ def fetch_gate() -> Optional[str]:
     except Exception:
         pass
     try:
+        # auditor-3 (12-30 14:17:12Z): no download starts while an owner-memory act lasts (a run that is on may end)
+        from . import owner_memory_duty as _omd
+        if _omd.acting():
+            return "owner_memory"
+    except Exception:
+        return "owner_memory"   # a rule that cannot answer while the owner's memory is short blocks the download
+    try:
         from . import resources as _res
         r = _res.power_block_reason(limits)
         if r is not None:
@@ -913,6 +938,19 @@ def _artifact_path(spec: ModelSpec) -> Path:
     return CACHE_DIR / spec.file
 
 
+def forget_verified(spec: ModelSpec) -> None:
+    """A wrong sum of this model (b3, auditor-3 20:24:02Z, 2): the cache's record of the file is thrown away, never the file. Its
+    .verified sidecar and the block memory of the file go; the next ensure reads the file whole, once, and loads it anew if it is
+    wrong. The file itself may be the owner's: it is not deleted here."""
+    path = _artifact_path(spec)
+    sidecar = path.with_suffix(path.suffix + ".verified")
+    try:
+        sidecar.unlink()
+    except FileNotFoundError:
+        pass
+    model_blocks.forget_path(path)
+
+
 def _sha256_file(path: Path) -> str:
     h = hashlib.sha256()
     with path.open("rb") as fh:
@@ -1055,10 +1093,23 @@ def _download(spec: ModelSpec, timeout: int) -> Optional[Path]:
         return None
     try:
         from .resources import weights_fetch_allowed
-        if not weights_fetch_allowed(_current_limits()):
-            log.warning("llm: %s not fetched -- this network reports itself as metered "
-                        "(set allow_metered_downloads to override)", spec.model_id)
+        import time as _time
+        now = _time.monotonic()
+        if _METERED_UNTIL.get(spec.model_id, 0.0) > now:      # refused a moment ago: no new try, no new line (MAIN 01:49:05Z, 1)
+            _record_fetch_error(spec, "metered_network")
             return None
+        if not weights_fetch_allowed(_current_limits()):
+            if spec.model_id not in _METERED_SAID:             # the line is written when the answer changes, not at every try
+                _METERED_SAID[spec.model_id] = True
+                log.warning("llm: %s not fetched -- this network reports itself as metered", spec.model_id)
+            _METERED_UNTIL[spec.model_id] = now + METERED_TRY_EVERY_S   # one try a minute while it stays so
+            _record_fetch_error(spec, "metered_network")       # a word of its own: the duty and the console say it (MAIN 01:22:14Z, 2)
+            return None
+        _METERED_SAID.pop(spec.model_id, None)
+        _METERED_UNTIL.pop(spec.model_id, None)
+        _err = last_fetch_error()                             # the network is allowed again: a metered word of THIS model goes now,
+        if _err and _err.get("model_id") == spec.model_id and _err.get("error") == "metered_network":   # not after the download
+            clear_last_fetch_error(spec.model_id)            # (auditor MAIN 02:24:03Z); another error of the model stays
     except Exception:
         pass
 

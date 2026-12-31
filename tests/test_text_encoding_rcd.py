@@ -27,6 +27,7 @@ ALLOWED = {
     ("resources", "run"): "ioreg (macOS), xprintidle / nmcli (Linux), a fixed powershell word (metered/unmetered/unknown)",
     ("runtime_anomalies", "open"): "Linux /proc/self files, ASCII",
     ("selfcheck", "open"): "os.devnull, written to and discarded",
+    ("win_serve_stage", "open"): "tarfile.open of the packed set archive (a gzip container, binary; no text is read)",
     ("serve_launch", "read_text"): "Linux-only root launcher; /proc and /sys, ASCII",
     ("split_handoff", "run"): "Linux-only (split stages)",
     ("split_launch", "run"): "Linux-only root launcher",

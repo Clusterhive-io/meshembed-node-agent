@@ -9,6 +9,9 @@ import pytest
 from meshembed_node import split_handoff as H
 from meshembed_node import split_launch as L
 
+pytestmark = pytest.mark.unit
+
+
 UID = os.getuid()
 
 

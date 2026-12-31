@@ -7,6 +7,9 @@ import pytest
 
 from meshembed_node import split_overlay_node as O
 
+pytestmark = pytest.mark.unit
+
+
 ME, PEER = "node-me", "node-peer"
 OWN_PUB = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE="
 PEER_PUB = "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI="

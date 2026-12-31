@@ -2,6 +2,7 @@
 3,600 s; a later load resets it to the first wait; a first wait above the cap wins. Lightweight: no model is loaded."""
 import random
 import threading
+import time
 from collections import OrderedDict
 
 import pytest
@@ -234,6 +235,7 @@ def test_a_request_frees_its_own_room_through_encode_one(monkeypatch):
     monkeypatch.setattr(E, "_HAVE_ST", True)
     monkeypatch.setattr(E, "embed_readings", lambda: (10000.0, 1024.0, 0.0))
     enc, released = _stub_enc(monkeypatch)
+    enc._last_encode_at = time.monotonic() - 10_000.0      # idle for long, whatever the computer's uptime (auditor MAIN 19:52:36Z)
     enc._busy = 1                                          # the request's own count
     enc._size_by_model = {"B": 1024}
     enc._pinned = None

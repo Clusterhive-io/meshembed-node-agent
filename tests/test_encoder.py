@@ -8,6 +8,9 @@ from unittest.mock import patch, MagicMock
 import numpy as np
 import pytest
 
+pytestmark = pytest.mark.unit
+
+
 
 def _fresh_encoder_module():
     """Re-import the encoder cleanly (resets device-detection globals).
@@ -56,6 +59,7 @@ def test_detect_cuda_preferred(monkeypatch):
     is what this test used to do — therefore fails on any host without a working
     CUDA torch, i.e. on every CI runner and on 189.
     """
+    pytest.importorskip("torch")   # no torch on a machine without it: skipped, said so (auditor MAIN 02:24:06Z)
     import torch
 
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)

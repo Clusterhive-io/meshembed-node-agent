@@ -86,6 +86,7 @@ def _refresh(tmp_path, *, node_unit=NODE_UNIT, limits=False, serve=False, node_i
         nid.write_text("abcd1234\n")
     stubs = ('install_limits_units(){ echo "LIMITS refresh=${UNITS_REFRESH:-0} $*"; }\n'
              'install_serve_units(){ echo "SERVE refresh=${UNITS_REFRESH:-0} serve=${MESHEMBED_ENABLE_SERVE:-0} $*"; }\n'
+             'install_needrestart_rule(){ echo "RULE"; }\n'   # stubbed here: the rule has its own tests in test_installer_needrestart_rule.py
              'VENV_PY=/opt/meshembed-node/.venv/bin/python\n')
     p = _bash(stubs + _fn("_systemd_dir") + _fn("_node_unit_layout") + _fn("refresh_owned_units_from_unit")
               + "refresh_owned_units_from_unit\necho DONE\n",

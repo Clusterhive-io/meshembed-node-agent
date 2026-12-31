@@ -35,9 +35,14 @@ class _UnixHTTPConnection(http.client.HTTPConnection):
         self.sock = s
 
 
-def forward(body: Dict[str, Any], *, sock: Path = SOCKET, timeout: float = 110.0) -> Tuple[bool, Any]:
+def forward(body: Dict[str, Any], *, sock: Path = SOCKET, timeout: float = 110.0,
+            opener: Optional[Callable[[float], Any]] = None) -> Tuple[bool, Any]:
     """(True, completion) or (False, closed code): engine_down / engine_error / bad_request."""
-    c = _UnixHTTPConnection(str(sock), timeout)
+    c = None
+    try:
+        c = opener(timeout) if opener is not None else _UnixHTTPConnection(str(sock), timeout)
+    except Exception:                               # the opener's own line only: the question gets its answer (auditor MAIN 19:29:11Z)
+        return False, "engine_down"
     try:
         try:
             c.request("POST", "/v1/chat/completions", body=json.dumps(body).encode(),
@@ -149,13 +154,19 @@ class _Frames:
 
 
 def stream_job(post, node_id: str, job: Dict[str, Any], *, sock: Path = SOCKET, timeout: float = 110.0,
+               opener: Optional[Callable[[float], Any]] = None,
                clock: Callable[[], float] = time.monotonic) -> Tuple[bool, str]:
     """EP1: run one job on the local engine with stream=true and post its pieces as frame batches, keepalives
     while none come, then a final post with the usage. (True, "served") or (False, closed code)."""
     fr = _Frames(post, node_id, job["req_id"], clock)
     t0 = clock()
     body = dict(job["body"], stream=True, stream_options={"include_usage": True})
-    c = _UnixHTTPConnection(str(sock), timeout)
+    c = None
+    try:
+        c = opener(timeout) if opener is not None else _UnixHTTPConnection(str(sock), timeout)
+    except Exception:                               # the opener's own line only: the question gets its answer (auditor MAIN 19:29:11Z)
+        fr.send([], done=True, ok=False, code="engine_down")
+        return False, "engine_down"
     raw: Optional[socket.socket] = None
     r = None
     try:
@@ -259,22 +270,43 @@ def request_stop(reason: str, path: Path = STOP_REQUEST) -> None:
         os.close(fd)
 
 
+# CALLER-QUIET: set while an answer is in progress (see serve_once).
+ANSWERING = threading.Event()
+
+
 def serve_once(post: Callable[[str, Dict[str, Any], float], Tuple[int, Any]], node_id: str, models: List[str], *,
                decide: Callable[[], Tuple[bool, str]], sock: Path = SOCKET, stop_path: Path = STOP_REQUEST,
                serving: Optional[Dict[str, Any]] = None, wait_s: float = 20.0,
-               duty_mark: Optional[Callable[[float], None]] = None) -> str:
+               duty_mark: Optional[Callable[[float], None]] = None,
+               opener: Optional[Callable[[float], Any]] = None,
+               stopper: Optional[Callable[[str], None]] = None) -> str:
     """One cycle. `post(path, json, timeout) -> (status, json)` is the daemon's authenticated backend call.
     Returns what happened: yield:<reason> | idle | served | failed:<code>."""
     serving = serving if serving is not None else {}
     ok, reason = decide()
     if not ok:
         if serving.get("running", True):
-            request_stop(reason, stop_path)
+            # the system's own stop (S-1: a system without a request file is told through its platform); Linux: the same file
+            (stopper if stopper is not None else (lambda r: request_stop(r, stop_path)))(reason)
             serving["running"] = False
         return f"yield:{reason}"
     status, job = post("/nodes/serve/next", {"node_id": node_id, "models": models, "wait_s": wait_s}, wait_s + 10)
     if status == 204 or not job:
         return "idle"
+    # CALLER-QUIET (auditor-3 00:20:35Z, item 4): set from the moment a job is given until its result is posted (or the
+    # attempt fails), so the leaving of the daemon can see whether an answer is in progress. The long wait for a question
+    # above is NOT in it: an idle chat is quiet.
+    ANSWERING.set()
+    try:
+        return _answer(post, node_id, job, sock=sock, duty_mark=duty_mark, opener=opener)
+    finally:
+        ANSWERING.clear()
+
+
+def _answer(post: Callable[[str, Dict[str, Any], float], Tuple[int, Any]], node_id: str, job: Dict[str, Any], *,
+            sock: Path = SOCKET, duty_mark: Optional[Callable[[float], None]] = None,
+            opener: Optional[Callable[[float], Any]] = None) -> str:
+    """The answer to one job: stream, tools or plain, then its result. Called only by serve_once, under ANSWERING."""
     t0 = time.monotonic()
     spec = job.get("tools")
     streamed = job.get("stream") is True                   # EP1: the backend marked this attempt for frame batches
@@ -282,7 +314,7 @@ def serve_once(post: Callable[[str, Dict[str, Any], float], Tuple[int, Any]], no
     allowed = None if spec is True else (spec if isinstance(spec, list) and spec
                                          and all(isinstance(t, str) for t in spec) else False)
     if streamed and (allowed is False or not serve_tools.available()):
-        good, code = stream_job(post, node_id, job, sock=sock)
+        good, code = stream_job(post, node_id, job, sock=sock, opener=opener)
         if duty_mark:
             duty_mark(time.monotonic() - t0)
         return "served" if good else f"failed:{code}"
@@ -290,7 +322,7 @@ def serve_once(post: Callable[[str, Dict[str, Any], float], Tuple[int, Any]], no
         # the router marked the request (catalogue supports_tools + the caller's builtin_tools): evaluated here;
         # nothing of the tool step leaves the node (T9)
         rep: Dict[str, int] = {}
-        run = lambda: serve_tools.run_with_tools(job["body"], lambda b, t: forward(b, sock=sock, timeout=t),
+        run = lambda: serve_tools.run_with_tools(job["body"], lambda b, t: forward(b, sock=sock, timeout=t, opener=opener),
                                                  report=rep, tools=allowed)
         if streamed:                                         # EP1: the rounds under keepalives, the answer as frames
             fr = _Frames(post, node_id, job["req_id"])
@@ -312,7 +344,7 @@ def serve_once(post: Callable[[str, Dict[str, Any], float], Tuple[int, Any]], no
         good, out = run()
     else:
         rep = None
-        good, out = forward(job["body"], sock=sock)
+        good, out = forward(job["body"], sock=sock, opener=opener)
     dur = time.monotonic() - t0
     if duty_mark:
         duty_mark(dur)

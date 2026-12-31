@@ -51,7 +51,7 @@ class World:
     def duty(self, **kw):
         _, trust = _key()
 
-        def serve_once(post, node_id, models, *, decide, sock, stop_path, serving):
+        def serve_once(post, node_id, models, *, decide, sock, stop_path, serving, **_kw):
             ok, why = decide()
             if not ok:
                 SC.request_stop(why, stop_path)
