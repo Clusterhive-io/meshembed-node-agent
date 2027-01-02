@@ -211,9 +211,11 @@ def test_intel_mac_never_resolves_a_cryptography_without_a_wheel():
     """cryptography >= 49 ships no x86_64 macOS wheel (2026-10-15 Mac run: the sdist build failed).
     The Intel-Mac marker must cap it below 49; everyone else keeps the open range."""
     py = (_ROOT / "pyproject.toml").read_text()
-    assert "\"cryptography>=42.0,<49 ; sys_platform == 'darwin' and platform_machine == 'x86_64'\"" in py
-    assert "\"cryptography>=42.0 ; sys_platform != 'darwin' or platform_machine != 'x86_64'\"" in py
+    assert "\"cryptography>=48.0,<49 ; sys_platform == 'darwin' and platform_machine == 'x86_64'\"" in py
+    assert "\"cryptography>=50 ; sys_platform != 'darwin'\"" in py
+    assert "\"cryptography>=48.0 ; sys_platform == 'darwin' and platform_machine != 'x86_64'\"" in py
     assert '"cryptography>=42.0",' not in py
+    assert '"cryptography>=42.0' not in py   # the floor is 48 everywhere (researcher 12:45:09Z)
     assert "--prefer-binary" in (_ROOT / "install-mac.sh").read_text()
 
 

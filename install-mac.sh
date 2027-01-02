@@ -241,7 +241,7 @@ else
 fi
 # Fallback only for a bare `curl | bash`; OTA passes MESHEMBED_RELEASE_TAG.
 # A stale literal here silently broke self-update (see install.sh).
-RELEASE_TAG="${MESHEMBED_RELEASE_TAG:-v0.3.96}"
+RELEASE_TAG="${MESHEMBED_RELEASE_TAG:-v0.3.97}"
 REPO="Clusterhive-io/meshembed-node-agent"
 
 # PEP 668 (moved above the signature check, which now pip-installs into PYTHON_BIN too): Homebrew Python (and python.org Python via brew) now ships
@@ -322,7 +322,7 @@ if [ -n "$RELEASE_PUBKEY_HEX" ]; then
         info "  installing 'cryptography' into $PYTHON_BIN for the signature check..."
         # Wheels only (no sdist build running before anything is verified) and a bounded
         # range (auditor 2026-10-04).
-        "$PYTHON_BIN" -m pip install --quiet $PIP_EXTRA --only-binary=:all: "cryptography>=42,<47" \
+        "$PYTHON_BIN" -m pip install --quiet $PIP_EXTRA --only-binary=:all: "cryptography>=48,<49" \
             || fail "cannot install 'cryptography' into $PYTHON_BIN -- refusing to install unverified code"
     fi
     "$PYTHON_BIN" - "$TMPSIG/SHA256SUMS" "$TMPSIG/SHA256SUMS.sig" "$RELEASE_PUBKEY_HEX" <<'PYEOF' || fail "release signature verification FAILED -- aborting install"

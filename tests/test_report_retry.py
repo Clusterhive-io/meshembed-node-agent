@@ -41,7 +41,7 @@ def wire(monkeypatch):
     """answers: an int (HTTP status) or an exception instance, one per POST. Time is fake: sleep advances it."""
     state = {"answers": [], "posts": [], "sleeps": [], "now": 1000.0}
 
-    def _post(url, json=None, headers=None, timeout=None):
+    def _post(url, json=None, headers=None, timeout=None, allow_redirects=None):
         state["posts"].append({"payload": json, "timeout": timeout, "at": state["now"]})
         a = state["answers"].pop(0)
         if isinstance(a, Exception):
@@ -62,7 +62,7 @@ def _send(error=None, received_at=1000.0, assignment=BASE):
     return worker._report(_cfg(), assignment, [] if error else [[0.1]], 0.1, 1000, error, received_at=received_at)
 
 
-@pytest.mark.parametrize("first", [502, 503, 504, requests.ConnectionError("reset"), requests.Timeout("read")])
+@pytest.mark.parametrize("first", [502, 503, 504, 302, 307, requests.ConnectionError("reset"), requests.Timeout("read")])
 def test_a_completed_report_is_re_sent_after_a_transient_failure(wire, first):
     wire["answers"] = [first, 200]
     assert _send() is True

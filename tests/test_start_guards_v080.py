@@ -73,6 +73,8 @@ def test_w2_agent_daemon_has_no_top_level_posix_import():
 
 
 def test_d4_selfcheck_passes_here_and_fails_closed_with_closed_codes(monkeypatch, capsys):
+    # torch has its own rows (test_selfcheck_torch_loads), and the job "start smoke / linux" installs the package and loads it for real
+    monkeypatch.setattr(SC, "torch_problem", lambda: None)
     ok, problems = SC.check()
     assert ok and problems == []
     real = SC.importlib.import_module
@@ -117,13 +119,18 @@ def test_f80_6_every_catalogue_load_reads_the_packaged_file():
 
 def test_d4_selfcheck_as_the_installers_run_it_writes_nothing(tmp_path):
     """python -I -m meshembed_node selfcheck, as all three installers call it: exit 0, one closed line, no file."""
+    import importlib.util
     import subprocess
     env = {"HOME": str(tmp_path), "PATH": "/usr/bin:/bin", "PYTHONPATH": str(PKG.parent)}
     p = subprocess.run([sys.executable, "-c", "import sys; sys.argv=['meshembed_node','selfcheck']; "
                         "import runpy; runpy.run_module('meshembed_node', run_name='__main__')"],
                        env=env, capture_output=True, text=True, timeout=120)
-    assert p.returncode == 0, p.stdout + p.stderr
-    assert p.stdout.strip() == "meshembed-node selfcheck ok"
+    if importlib.util.find_spec("torch") is not None:   # a machine with torch: the selfcheck says ok
+        assert p.returncode == 0, p.stdout + p.stderr
+        assert p.stdout.strip() == "meshembed-node selfcheck ok"
+    else:                                               # a machine without torch: the one closed word, exit 1
+        assert p.returncode == 1, p.stdout + p.stderr
+        assert p.stdout.strip() == "meshembed-node selfcheck FAILED: torch_not_loadable"
     assert p.stderr == ""                                                # SC-1: nothing on stderr at all
     assert list(tmp_path.iterdir()) == []                                # nothing written under HOME
 

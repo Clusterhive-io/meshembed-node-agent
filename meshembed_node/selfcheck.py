@@ -29,10 +29,29 @@ LINUX_ONLY_BY_DESIGN = {
 }
 
 
+TORCH_NOT_LOADABLE = "torch_not_loadable"
+
+
+def torch_problem() -> "str | None":
+    """developer2, 2026-12-31 (auditor MAIN 19:16:00Z point 1): torch must REALLY load and compute, not only be laid down.
+    On a fresh Windows 11 without Microsoft's Visual C++ runtime `import torch` fails, and the self-check of the imports
+    of our own modules said "ok" anyway. Returns the closed word, never the exception text (it may name a local path)."""
+    try:
+        import torch
+        if float(torch.tensor([1.0, 2.0]).sum().item()) != 3.0:
+            return TORCH_NOT_LOADABLE
+    except BaseException:   # noqa: BLE001 - a native library can fail with anything, including SystemExit-like errors
+        return TORCH_NOT_LOADABLE
+    return None
+
+
 def check() -> Tuple[bool, List[str]]:
     """(ok, problems). A problem is "<module>:<ExceptionType>" or "<guard>:<ExceptionType>"; never a message text."""
     import meshembed_node
     problems: List[str] = []
+    tp = torch_problem()                           # before anything else: a computer that cannot run torch registers nothing
+    if tp is not None:
+        problems.append(tp)
     names = sorted(m.name for m in pkgutil.iter_modules(meshembed_node.__path__))
     for name in names:
         if name in LINUX_ONLY_BY_DESIGN:

@@ -215,6 +215,13 @@ def _hardware_info() -> Dict[str, Any]:
     # change): the install summary (docs/DESIGN_NODE_MAINTENANCE_2026-10-14.md -- python,
     # tool, pip, runtime present; strings/bools only) and, when active, safe mode
     # (docs/DESIGN_CPU_FEATURE_GUARD_2026-10-14.md). Hints for the fleet view.
+    # one reported field per computer: can ML-DSA, and the cryptography version (auditor MAIN 13:04:17Z point 2):
+    # in the poll, which the backend stores on every poll; not in the registration (its form drops unknown fields)
+    try:
+        from .mldsa_probe import ml_dsa_capability as _ml_dsa_capability
+        hw["ml_dsa"] = _ml_dsa_capability()
+    except Exception:
+        pass
     try:
         from .install_manifest import summary as _install_summary
         _ins = _install_summary()
@@ -466,16 +473,25 @@ def _headers(api_key: str) -> Dict[str, str]:
 def _post_dated(base: str, path: str, payload: dict, api_key: str, timeout: int = 60):
     """P-3 (auditor-3 05:05:15Z): like _post, but also returns the response's Date header and the local time the response
     arrived. Used ONLY for the probe's plan fetch, so the skew check reads the Date from the same response that carried the plan."""
-    resp = requests.post(f"{base}{path}", json=payload, headers=_headers(api_key), timeout=timeout)
+    resp = requests.post(f"{base}{path}", json=payload, headers=_headers(api_key), timeout=timeout, allow_redirects=False)
     arrived = time.time()
+    _refuse_redirect(resp)
     resp.raise_for_status()
     return resp.json(), resp.headers.get("Date"), arrived
 
 
+def _refuse_redirect(resp) -> None:
+    """AGENT-FOLLOWS-REDIRECTS (auditor MAIN 2027-01-01 15:38:46Z): a redirect is an error. The key is never
+    sent on to another address; the calls below say allow_redirects=False, and this names the refusal."""
+    if 300 <= int(getattr(resp, "status_code", 0) or 0) < 400:
+        raise RuntimeError("the backend answered with a redirect; nothing was sent on.")
+
+
 def _post(base: str, path: str, payload: dict, api_key: str, timeout: int = 60) -> dict:
     resp = requests.post(
-        f"{base}{path}", json=payload, headers=_headers(api_key), timeout=timeout
+        f"{base}{path}", json=payload, headers=_headers(api_key), timeout=timeout, allow_redirects=False
     )
+    _refuse_redirect(resp)
     resp.raise_for_status()
     return resp.json()
 
@@ -928,9 +944,11 @@ def _report(cfg: Config, assignment: Dict[str, Any], embeddings: list,
                 json=payload,
                 headers=headers,
                 timeout=req_timeout,
+                allow_redirects=False,
             )
             _code = getattr(resp, "status_code", None)
-            if _code in REPORT_RETRY_STATUSES:
+            # a redirect is tried again like 502/503/504: a login page in between for a minute must not drop the work (auditor MAIN 15:54:40Z c)
+            if _code in REPORT_RETRY_STATUSES or (isinstance(_code, int) and 300 <= _code < 400):
                 raise _RetryableReport(f"HTTP {_code}")
             resp.raise_for_status()
             if attempt:
@@ -1867,16 +1885,18 @@ def _start_agent_host(cfg: Config) -> str:
     from pathlib import Path as _Path
 
     def node_post(path, body, timeout):
-        r = requests.post(f"{cfg.backend_url}{path}", json=body, headers=_headers(cfg.api_key), timeout=timeout)
+        r = requests.post(f"{cfg.backend_url}{path}", json=body, headers=_headers(cfg.api_key), timeout=timeout,
+                          allow_redirects=False)
         return r.status_code, (r.json() if r.status_code == 200 and r.content else None)
 
     def node_get(path, timeout):
-        r = requests.get(f"{cfg.backend_url}{path}", headers=_headers(cfg.api_key), timeout=timeout)
+        r = requests.get(f"{cfg.backend_url}{path}", headers=_headers(cfg.api_key), timeout=timeout,
+                         allow_redirects=False)
         return r.status_code, (r.json() if r.status_code == 200 else None)
 
     def lane_post(path, body, headers, timeout):            # the lane key is added by the bridge, never by the agent
         r = requests.post(f"{cfg.backend_url}{path}", json=body, headers={**headers, "Content-Type": "application/json"},
-                          timeout=timeout)
+                          timeout=timeout, allow_redirects=False)
         try:
             return r.status_code, r.json()
         except ValueError:
@@ -1919,7 +1939,8 @@ def _start_serve_duty(cfg: Config) -> str:
         return off
 
     def node_post(path, body, timeout):
-        r = requests.post(f"{cfg.backend_url}{path}", json=body, headers=_headers(cfg.api_key), timeout=timeout)
+        r = requests.post(f"{cfg.backend_url}{path}", json=body, headers=_headers(cfg.api_key), timeout=timeout,
+                          allow_redirects=False)
         return r.status_code, (r.json() if r.status_code == 200 and r.content else None)
     try:
         duty = SDY.ServeDuty(cfg.node_id, node_post, gate=lambda: _gate_reason(_SERVE_LIMITS),

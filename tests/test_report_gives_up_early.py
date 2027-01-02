@@ -54,7 +54,7 @@ def _run(monkeypatch, *, outage_s, received_at, timeout_s):
     monkeypatch.setattr(worker, "time", clock)
     calls = []
 
-    def fake_post(url, json=None, headers=None, timeout=None):
+    def fake_post(url, json=None, headers=None, timeout=None, allow_redirects=None):
         calls.append(clock.now)
         if clock.now < outage_s:
             raise requests.ConnectionError("network away")

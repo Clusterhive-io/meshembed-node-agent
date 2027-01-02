@@ -134,9 +134,11 @@ def test_register_no_save_must_show_the_only_copy(monkeypatch, capsys):
     assert "msh_node_SECRETKEY" in out and "ONLY copy" in out
 
 
-def test_register_json_is_unchanged_for_the_installers(monkeypatch, capsys):
+def test_register_json_is_unchanged_for_the_installers(monkeypatch, capfd):
+    # developer2 2026-12-31: the answer now goes to file descriptor 1 itself (stdout_guard.emit_json_line), so the test
+    # reads the descriptor, as an installer does
     _register_ok(monkeypatch, json_out=True, no_save=True)
-    assert '"api_key": "msh_node_SECRETKEY"' in capsys.readouterr().out
+    assert '"api_key": "msh_node_SECRETKEY"' in capfd.readouterr().out
 
 
 pytestmark = pytest.mark.unit   # CI-COVER (b) 2026-11-09: so CI T1 (scripts/run-tests.sh unit) runs this file

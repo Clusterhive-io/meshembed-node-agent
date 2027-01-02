@@ -91,6 +91,8 @@ iwr https://meshembed.clusterhive.io/install.ps1 -OutFile install.ps1
 powershell -ExecutionPolicy Bypass -File .\install.ps1 -InviteToken 'PASTE-TOKEN-HERE' -BackendUrl 'https://meshembed.clusterhive.io'
 ```
 
+**A note for Windows:** a fresh Windows 11 may need Microsoft's Visual C++ runtime before the node can run. The installer brings it (winget, else Microsoft's own file, checked for its Microsoft signature); that step needs administrator rights, and the installer says so if it does not have them.
+
 ### Native-package asset map
 
 Pre-built packages produced by GitHub Actions on the corresponding OS

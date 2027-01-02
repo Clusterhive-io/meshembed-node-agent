@@ -34,15 +34,15 @@ def test_verification_prefers_the_daemons_own_interpreter():
     assert 'env["MESHEMBED_DAEMON_PYTHON"] = _sys.executable' in worker
 
 
-def test_cryptography_is_fetched_as_wheels_in_a_bounded_range():
-    for name in ("install-mac.sh", "install.ps1"):
-        src = _src(name)
-        assert '--only-binary=:all: "cryptography>=42,<47"' in src, name
+def test_cryptography_is_fetched_as_wheels_in_a_bounded_range():  # 0.3.97 (auditor MAIN LOW): Windows and Linux >=50,<52; Intel Mac <49
+    assert '--only-binary=:all: "cryptography>=48,<49"' in _src("install-mac.sh")
+    assert '--only-binary=:all: "cryptography>=50,<52"' in _src("install.ps1")
+    assert '"cryptography>=42,<47"' not in _src("install.sh") and '"cryptography>=42,<47"' not in _src("install.ps1")
     region = _src("install.sh").split('_VERIFY_PY=""')[1].split("PYEOF")[0]
     pips = [l for l in region.splitlines() if "pip install" in l]
     assert pips and all('--python "$TMPSIG/verify-venv/bin/python"' in l for l in pips), \
         "Linux never pip-installs into the system or the daemon's Python before verifying"
-    assert all('--only-binary :all: "cryptography>=42,<47"' in l for l in pips)
+    assert all('--only-binary :all: "cryptography>=50,<52"' in l for l in pips)
 
 
 def test_linux_finds_the_daemons_python_from_its_parent_process(tmp_path):

@@ -77,7 +77,7 @@ def _patch_post(monkeypatch):
         def json(self):
             return {"ok": True}
 
-    def _fake_post(url, json=None, headers=None, timeout=None):
+    def _fake_post(url, json=None, headers=None, timeout=None, allow_redirects=None):
         captured["payload"] = json
         return _Resp()
 

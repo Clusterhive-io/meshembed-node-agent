@@ -161,7 +161,11 @@ def _cmd_register(args: argparse.Namespace) -> None:
               "Close the program that holds it, then run register again with the same invite.", file=sys.stderr)
         sys.exit(1)
     try:
-        resp = requests.post(f"{backend}/nodes/register", json=payload, timeout=15)
+        resp = requests.post(f"{backend}/nodes/register", json=payload, timeout=15, allow_redirects=False)
+        if 300 <= resp.status_code < 400:
+            print("Error: the registration was answered with a redirect to another address; nothing was sent on. "
+                  "If nothing was registered, the invitation is still good.", file=sys.stderr)
+            sys.exit(1)
         resp.raise_for_status()
     except requests.HTTPError as exc:
         detail = ""
@@ -177,6 +181,12 @@ def _cmd_register(args: argparse.Namespace) -> None:
         if getattr(exc.response, "status_code", None) == 409 and "invite_token_already_used" in str(detail):
             enrolled = _enrolled_here(backend)
             if enrolled:
+                if args.json:
+                    # developer2 2026-12-31 (auditor MAIN 19:40:48Z point 4): a success for the installer, as JSON, no key;
+                    # the credentials already on disk stand
+                    from .stdout_guard import emit_json_line
+                    emit_json_line({"already_enrolled": True, "node_id": enrolled})
+                    sys.exit(0)
                 print(f"This invite was already used, and this machine is already enrolled with {backend} "
                       f"as node {enrolled} (credentials in ~/.meshembed/.env). Nothing to do.")
                 sys.exit(0)
@@ -187,17 +197,22 @@ def _cmd_register(args: argparse.Namespace) -> None:
         print(f"Error: {exc}", file=sys.stderr)
         sys.exit(1)
 
-    data = resp.json()
+    try:
+        data = resp.json()
+    except ValueError:
+        print("Error: the registration answer was not JSON (the answer is not printed). Nothing was registered by this computer "
+              "from that answer. If nothing was registered, the invitation is still good.", file=sys.stderr)
+        sys.exit(1)
     # The backend may have RE-ESTABLISHED an existing node rather than creating
     # one, in which case its node_id is authoritative and differs from the uuid
     # we generated. Echoing our own would write the wrong id into .env.
     node_id = data.get("node_id") or node_id
     data["node_id"] = node_id
-
     if args.json:
         # Machine output: the installers capture it into a variable and write the .env
         # themselves; never echoed to a console by them.
-        print(json.dumps(data))
+        from .stdout_guard import emit_json_line   # developer2 2026-12-31: the answer alone on standard output
+        emit_json_line(data)
     else:
         # The API key is a credential: never on the console when it is being saved (finding
         # F4, 2026-10-15: a console with "api_key: msh_node_..." was pasted into chat).
@@ -433,7 +448,12 @@ def main() -> None:
         sys.exit(_remove_serve((["--look"] if args.look else []) + (["--yes"] if args.yes else [])))
 
     if args.command == "register":
-        _cmd_register(args)
+        from .stdout_guard import json_stdout_guard
+        if getattr(args, 'json', False):
+            with json_stdout_guard():
+                _cmd_register(args)
+        else:
+            _cmd_register(args)
     elif args.command == "run":
         _cmd_run(args)
     else:

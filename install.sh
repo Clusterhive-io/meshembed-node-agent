@@ -593,7 +593,7 @@ fi
 # OTA passes MESHEMBED_RELEASE_TAG explicitly (see worker._perform_self_update),
 # because a stale literal here silently broke every self-update: the post-install
 # guard below compared the freshly-installed version against THIS value.
-RELEASE_TAG="${MESHEMBED_RELEASE_TAG:-v0.3.96}"
+RELEASE_TAG="${MESHEMBED_RELEASE_TAG:-v0.3.97}"
 REPO="Clusterhive-io/meshembed-node-agent"
 PACKAGE_URL="${MESHEMBED_PACKAGE_URL:-https://github.com/${REPO}/archive/refs/tags/${RELEASE_TAG}.tar.gz}"
 
@@ -737,7 +737,7 @@ if [ -n "$RELEASE_PUBKEY_HEX" ]; then
             info "  no Python with 'cryptography' here -- preparing a throwaway one for the signature check"
             ensure_uv
             { uv venv -q "$TMPSIG/verify-venv" \
-                && uv pip install -q --python "$TMPSIG/verify-venv/bin/python" --only-binary :all: "cryptography>=42,<47"; } >/dev/null 2>&1 \
+                && uv pip install -q --python "$TMPSIG/verify-venv/bin/python" --only-binary :all: "cryptography>=50,<52"; } >/dev/null 2>&1 \
                 || fail "could not prepare 'cryptography' for the signature check -- refusing to install unverified code"
             _VERIFY_PY="$TMPSIG/verify-venv/bin/python"
         fi

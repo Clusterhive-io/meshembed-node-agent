@@ -39,7 +39,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
 # --- Output helpers ----------------------------------------------------
-$TOTAL_STEPS = 9
+$TOTAL_STEPS = 10
 $script:currentStep = 0
 $script:state = @{
     pythonReady = $false
@@ -61,6 +61,149 @@ function Step($name) {
 }
 function Ok    { Write-Host "  [OK] $args" -ForegroundColor Green }
 function Info  { Write-Host "  * $args" -ForegroundColor Gray }
+
+# --- BEGIN WINDOWS RUNTIME HELPERS (developer2, 2026-12-31; auditor MAIN 19:42:51Z) ---
+# The Windows cure: Microsoft's Visual C++ runtime, the secure folder for a downloaded installer, and the reading of the
+# register answer. Called by the flow below: the runtime step, the self-check retry, and the register answer.
+$script:VcRuntimeFiles = @('vcruntime140.dll', 'vcruntime140_1.dll', 'msvcp140.dll')
+
+function Test-VcRuntimePresent {
+    # A quick look only: the three files are there. The truth is the self-check that really loads torch.
+    $sys = Join-Path $env:SystemRoot 'System32'
+    foreach ($f in $script:VcRuntimeFiles) {
+        if (-not (Test-Path -LiteralPath (Join-Path $sys $f))) { return $false }
+    }
+    return $true
+}
+
+function Test-IsAdministrator {
+    $id = [Security.Principal.WindowsIdentity]::GetCurrent()
+    return (New-Object Security.Principal.WindowsPrincipal $id).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
+function Set-AdminsOnlyAcl([string]$path) {
+    # Administrators and SYSTEM only, inherited by what lies in it; nothing else may rename or remove inside.
+    $acl = New-Object System.Security.AccessControl.DirectorySecurity
+    $acl.SetAccessRuleProtection($true, $false)
+    foreach ($sid in @('S-1-5-32-544', 'S-1-5-18')) {          # Administrators, SYSTEM
+        $who = New-Object System.Security.Principal.SecurityIdentifier($sid)
+        $rule = New-Object System.Security.AccessControl.FileSystemAccessRule($who, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow')
+        $acl.AddAccessRule($rule)
+    }
+    Set-Acl -LiteralPath $path -AclObject $acl
+}
+
+function New-AdminsOnlyFolder {
+    # A new folder with a random name made straight in $env:ProgramData, and no shared base folder: a base made first by
+    # another account would keep that account as owner, who could give itself the rights back (auditor MAIN 22:06:42Z).
+    # The folder is administrators-only. The file is checked and started only inside it; the folder goes afterwards by its
+    # exact path.
+    # NEVER ProgramData\MeshEmbed itself: the owner's pause mark lives there (auditor MAIN 20:04:25Z point 2)
+    $name = 'vc-' + [guid]::NewGuid().ToString('N')
+    $dir = Join-Path $env:ProgramData $name
+    New-Item -ItemType Directory -Path $dir -ErrorAction Stop | Out-Null
+    Set-AdminsOnlyAcl $dir
+    # auditor bis (12:2x Z): the folder is open to every account between New-Item and the rights; it must be EMPTY once
+    # the rights are set, else it is refused (nothing is read from it, nothing is started from it)
+    if ((Get-ChildItem -LiteralPath $dir -Force | Measure-Object).Count -ne 0) {
+        throw "the new download folder was not empty once its rights were set - refused"
+    }
+    return $dir
+}
+
+function Install-VcRuntime {
+    param([switch]$SkipLook)
+    # Returns a closed word: 'present', 'installed', 'needs_restart', 'needs_admin', 'not_installed'.
+    # Order: a quick look (not the verdict); winget (its exit code into the log; "already installed, nothing newer" is not 0,
+    # so it falls through to the look); else Microsoft's own file in an admins-only folder, started only with a VALID Windows
+    # signature from Microsoft Corporation; else the closed word. Torch is the test that counts, after this returns.
+    if (-not $SkipLook -and (Test-VcRuntimePresent)) { return 'present' }
+    if (-not (Test-IsAdministrator)) { return 'needs_admin' }
+
+    $winget = Get-Command winget -ErrorAction SilentlyContinue
+    if ($winget) {
+        & winget install --id Microsoft.VCRedist.2015+.x64 -e --silent --accept-source-agreements --accept-package-agreements | Out-Null
+        $code = $LASTEXITCODE
+        Write-Host "winget exit code: $code"
+        if ($code -eq 3010) { return 'needs_restart' }
+        if ($code -eq 0 -and (Test-VcRuntimePresent)) { return 'installed' }
+    }
+
+    $dir = New-AdminsOnlyFolder
+    try {
+        $file = Join-Path $dir 'vc_redist.x64.exe'
+        Invoke-WebRequest -Uri 'https://aka.ms/vs/17/release/vc_redist.x64.exe' -OutFile $file -UseBasicParsing
+        $sig = Get-AuthenticodeSignature -LiteralPath $file
+        if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch '(^|, )O=Microsoft Corporation(,|$)') {
+            Write-Host "Microsoft's file is not signed by Microsoft Corporation (status $($sig.Status)); not started."
+            return 'not_installed'
+        }
+        $p = Start-Process -FilePath $file -ArgumentList '/install', '/quiet', '/norestart' -Wait -PassThru
+        Write-Host "vc_redist exit code: $($p.ExitCode)"
+        if ($p.ExitCode -eq 3010) { return 'needs_restart' }
+        if ($p.ExitCode -eq 0) { return 'installed' }
+    } catch {
+        Write-Host "Could not download Microsoft's runtime file."
+    } finally {
+        Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    return 'not_installed'
+}
+
+function Get-VcRuntimeSentence {
+    return "Windows needs Microsoft's Visual C++ runtime. Get it from https://aka.ms/vs/17/release/vc_redist.x64.exe, install it, then run this command again."
+}
+
+function Read-RegisterAnswer {
+    # Takes the ONE line that begins with "{" (the register command keeps standard output to that line). Under
+    # Set-StrictMode Latest a missing property is an error, so every field is asked for with PSObject.Properties first.
+    param([string]$StdoutText)
+    $lines = @($StdoutText -split "`r?`n" | Where-Object { $_.Trim() -ne '' })
+    $json = $lines | Where-Object { $_.TrimStart().StartsWith('{') } | Select-Object -Last 1
+    $before = ($lines | Where-Object { -not $_.TrimStart().StartsWith('{') }) -join ' '
+    if (-not $json) { return @{ ok = $false; data = $null; already = $false; words = $before } }
+    try { $data = $json | ConvertFrom-Json } catch { return @{ ok = $false; data = $null; already = $false; words = $before } }
+    if ($data.PSObject.Properties['already_enrolled'] -and $data.already_enrolled -eq $true) {
+        return @{ ok = $true; data = $data; already = $true; words = '' }
+    }
+    if (-not ($data.PSObject.Properties['api_key'] -and $data.api_key)) {
+        return @{ ok = $false; data = $data; already = $false; words = $before }
+    }
+    return @{ ok = $true; data = $data; already = $false; words = '' }
+}
+# --- Console: QuickEdit off for this window while the installer runs (auditor MAIN 14:25:31Z point 2, INSTALLER-FREEZES-ON-A-CLICK).
+# A click into a Windows console stops every program writing to it until a key is pressed. The mode is saved and put back at the
+# end and on the failure path; no rights needed. Quiet when the console cannot be read (a redirected run): the install goes on.
+$script:ConsoleModeSaved = $null
+function Disable-InstallerQuickEdit {
+    try {
+        if (-not ('MeshEmbedInstall.Con' -as [type])) {
+            Add-Type -Namespace 'MeshEmbedInstall' -Name 'Con' -MemberDefinition @"
+[System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)] public static extern System.IntPtr GetStdHandle(int nStdHandle);
+[System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)] public static extern bool GetConsoleMode(System.IntPtr h, out uint mode);
+[System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)] public static extern bool SetConsoleMode(System.IntPtr h, uint mode);
+"@
+        }
+        $h = [MeshEmbedInstall.Con]::GetStdHandle(-10)          # STD_INPUT_HANDLE
+        [uint32]$mode = 0
+        if (-not [MeshEmbedInstall.Con]::GetConsoleMode($h, [ref]$mode)) { return }
+        $script:ConsoleModeSaved = @{ Handle = $h; Mode = $mode }
+        [uint32]$quickEdit = 0x40                                # ENABLE_QUICK_EDIT_MODE
+        [uint32]$extended = 0x80                                 # ENABLE_EXTENDED_FLAGS: needed for the change to take
+        $new = ([uint32]$mode -band (-bnot $quickEdit)) -bor $extended
+        [void][MeshEmbedInstall.Con]::SetConsoleMode($h, $new)
+    } catch { }
+}
+function Restore-InstallerQuickEdit {
+    try {
+        if ($script:ConsoleModeSaved) {
+            [void][MeshEmbedInstall.Con]::SetConsoleMode($script:ConsoleModeSaved.Handle, [uint32]$script:ConsoleModeSaved.Mode)
+        }
+    } catch { }
+    $script:ConsoleModeSaved = $null
+}
+
+# --- END WINDOWS RUNTIME HELPERS ---
 function Warn  { Write-Host "  [!] $args" -ForegroundColor Yellow }
 # The REAL pause (DESIGN_H1 blocker 0.1; auditor P-a..P-c): an admin marker the daemon honours. P-b: this installer
 # never removes or rewrites it, and while it exists it never starts the node's task.
@@ -89,6 +232,7 @@ function Hide-LogSecrets {
 }
 
 function FailWithDiagnostic($msg) {
+    Restore-InstallerQuickEdit
     Write-Host ""
     Write-Host "  [X] FAILED at Step $($script:currentStep)/$TOTAL_STEPS" -ForegroundColor Red
     Write-Host "    $msg" -ForegroundColor Red
@@ -149,6 +293,8 @@ Write-Host ""
 Write-Host "================================================================" -ForegroundColor Cyan
 Write-Host "  MeshEmbed Node - installer v2 ($(Get-Date -Format 'u'))" -ForegroundColor Cyan
 Write-Host "================================================================" -ForegroundColor Cyan
+Disable-InstallerQuickEdit
+Write-Host "  If nothing moves, press Esc in this window." -ForegroundColor Yellow
 
 # --- WIN-APP-GUARD: Smart App Control is read and said (auditor 01:59:10Z, 01:59:28Z, 02:04:06Z, 02:04:09Z).
 # The value's place: HKLM\SYSTEM\CurrentControlSet\Control\CI\Policy, VerifiedAndReputablePolicyState
@@ -250,11 +396,22 @@ Ok "Backend URL: $BackendUrl"
 
 # Network reachability
 try {
-    $health = Invoke-WebRequest -Uri "$BackendUrl/healthz" -UseBasicParsing -TimeoutSec 10
-    if ($health.StatusCode -ne 200) {
-        FailWithDiagnostic "Backend /healthz returned HTTP $($health.StatusCode). Check internet connection + the backend URL."
+    # INSTALLER-HEALTH-ACCEPTS-ANY-PAGE (auditor MAIN 15:38:46Z): the answer must be exactly "ok", and no redirect is followed.
+    # PowerShell 5.1 (Dell 3, 15:56Z): without SilentlyContinue a login page's 302 is a plain error with no Response; with it the
+    # 302 comes back here. PowerShell 7 raises for a redirect: the catch below keeps that case.
+    $health = Invoke-WebRequest -Uri "$BackendUrl/healthz" -UseBasicParsing -TimeoutSec 10 -MaximumRedirection 0 -ErrorAction SilentlyContinue
+    if ($null -eq $health) {
+        FailWithDiagnostic "Could not reach $BackendUrl/healthz. Check internet connection or firewall."
+    }
+    if ($health.StatusCode -ne 200 -or ([string]$health.Content).Trim() -cne 'ok') {
+        FailWithDiagnostic "Something between this computer and MeshEmbed answers in its place, a login page or a filter, for example. $BackendUrl/healthz did not answer ok (HTTP $($health.StatusCode))."
     }
 } catch {
+    $code = 0
+    try { $code = [int]$_.Exception.Response.StatusCode } catch { }
+    if ($code -ge 300 -and $code -lt 400) {
+        FailWithDiagnostic "Something between this computer and MeshEmbed answers in its place, a login page or a filter, for example. $BackendUrl/healthz answered with a redirect (HTTP $code); nothing was sent on."
+    }
     FailWithDiagnostic "Could not reach $BackendUrl/healthz. ($($_.Exception.Message)). Check internet connection or firewall."
 }
 Ok "Backend reachable (/healthz -> 200)"
@@ -388,7 +545,7 @@ if ($NodePython -ne "python") { Info "Self-update: the daemon runs $NodePython" 
 # were already on, forever, with no error. PACKAGE_SOURCE is kept as an alias so
 # a node still running an older daemon keeps working.
 # Fallback only for a bare `irm | iex` install; OTA passes MESHEMBED_RELEASE_TAG.
-$ReleaseTag = if ($env:MESHEMBED_RELEASE_TAG) { $env:MESHEMBED_RELEASE_TAG } else { "v0.3.96" }
+$ReleaseTag = if ($env:MESHEMBED_RELEASE_TAG) { $env:MESHEMBED_RELEASE_TAG } else { "v0.3.97" }
 $PackageSource = if ($env:MESHEMBED_PACKAGE_URL) {
     $env:MESHEMBED_PACKAGE_URL
 } elseif ($env:MESHEMBED_PACKAGE_SOURCE) {
@@ -463,7 +620,7 @@ if ($ReleasePubKeyHex) {
         $VerifyPython = $NodePython
         & $VerifyPython -c "import importlib.util,sys; sys.exit(0 if importlib.util.find_spec('cryptography') else 1)"
         if ($LASTEXITCODE -ne 0) {
-            & $VerifyPython -m pip install --quiet --disable-pip-version-check --only-binary=:all: "cryptography>=42,<47"
+            & $VerifyPython -m pip install --quiet --disable-pip-version-check --only-binary=:all: "cryptography>=50,<52"
             if ($LASTEXITCODE -ne 0) { throw "could not install cryptography to verify the release signature - aborting install" }
         }
         $verifyPy = Join-Path $env:TEMP "meshembed_verify_sums.py"
@@ -762,11 +919,32 @@ if ($PackageSource -match '/tags/v([0-9][0-9A-Za-z.]*)\.tar\.gz$') {
 # nothing is registered and the task is not (re)started on it.
 # SC-1 (auditor 07:53Z): NO "2>&1" here and a LOCAL Continue: under this script's EAP "Stop", Windows PowerShell 5.1
 # turns a redirected native stderr line into a terminating error, which would fail a node that CAN start.
+# developer2 2026-12-31 (auditor MAIN 19:42:51Z, point 4): on Windows the runtime Microsoft's C++ libraries are brought
+# first; if torch still cannot load, the runtime is tried ONCE more and the self-check runs again.
+$rtState = ''
+if ($env:OS -eq 'Windows_NT') {
+    Step "Windows runtime for torch"
+    $rtState = Install-VcRuntime
+    Info "Windows runtime: $rtState"
+    if ($rtState -eq 'needs_restart') { FailWithDiagnostic "Restart the computer and run this command again." }
+}
 $scOut = & {
     $ErrorActionPreference = 'Continue'
     & $NodePython -I -m meshembed_node selfcheck | Select-Object -Last 1
 }
+if ($LASTEXITCODE -ne 0 -and "$scOut" -match 'torch_not_loadable') {
+    Info "torch cannot load yet: trying the runtime once more, then the self-check again"
+    $rtState = Install-VcRuntime -SkipLook
+    if ($rtState -eq 'needs_restart') { FailWithDiagnostic "Restart the computer and run this command again." }
+    $scOut = & {
+        $ErrorActionPreference = 'Continue'
+        & $NodePython -I -m meshembed_node selfcheck | Select-Object -Last 1
+    }
+}
 if ($LASTEXITCODE -ne 0) {
+    if ("$scOut" -match 'torch_not_loadable') {
+        FailWithDiagnostic "post-install selfcheck: torch cannot load on this computer (runtime: $rtState). $(Get-VcRuntimeSentence) The node is not started."
+    }
     FailWithDiagnostic "post-install selfcheck: $scOut - the installed node cannot start; not restarting it."
 }
 Ok "$scOut"
@@ -833,19 +1011,24 @@ if ($skipRegister) {
         Write-Host $registerErr -ForegroundColor Yellow
         FailWithDiagnostic "Registration failed (python exit $($proc.ExitCode)). See stderr above."
     }
-    try { $reg = $registerJson | ConvertFrom-Json } catch {
-        FailWithDiagnostic "Could not parse the registration response as JSON ($(if ($registerJson) { $registerJson.Length } else { 0 }) characters; the answer is not printed)."
+    $ans = Read-RegisterAnswer -StdoutText "$registerJson"
+    if (-not $ans.ok) {
+        if ($ans.words) { Warn "Words printed before the answer: $($ans.words)" }
+        FailWithDiagnostic "The registration answer could not be read ($(if ($registerJson) { $registerJson.Length } else { 0 }) characters). This computer may have been registered: remove the new row under Machines, make a new invitation, and run the command again."
     }
-    $NodeId  = $reg.node_id
-    $ApiKey  = $reg.api_key
-    $NodeNum = $reg.node_number
-    if (-not $ApiKey) {
-        FailWithDiagnostic "Registration response is missing api_key (the answer is not printed)."
+    $NodeId = $ans.data.PSObject.Properties['node_id'].Value
+    if ($ans.already) {
+        # already enrolled: a success; the credentials already on disk stand (the same path as a healthy existing install)
+        Ok "This machine is already enrolled - keeping the credentials already on disk."
+        $skipRegister = $true
+    } else {
+        $ApiKey  = $ans.data.PSObject.Properties['api_key'].Value
+        $NodeNum = $ans.data.PSObject.Properties['node_number'].Value
+        $script:state.registered = $true
+        $script:state.node_id = $NodeId
+        $script:state.api_key = $ApiKey
+        Ok ("Node registered - N-{0:D4} ({1})" -f $NodeNum, $NodeId.Substring(0, [Math]::Min(12, $NodeId.Length)))
     }
-    $script:state.registered = $true
-    $script:state.node_id = $NodeId
-    $script:state.api_key = $ApiKey
-    Ok ("Node registered - N-{0:D4} ({1})" -f $NodeNum, $NodeId.Substring(0, [Math]::Min(12, $NodeId.Length)))
 }
 
 # --- Step 6: Generate keypair + write .env (atomic) -------------------
@@ -1279,7 +1462,7 @@ function NodeStopped {    # true ONLY when identity is known, no daemon process 
 if ($Action -ne 'Status' -and -not $admin) { Write-Output 'refused: run elevated'; exit 2 }
 switch ($Action) {
   'Pause' {
-    if ($Code -notmatch '^[a-z_]{1,40}$') { Write-Output 'usage: -Action Pause -Code <a-z and _>'; exit 2 }
+    if ($Code -notmatch '^[a-z_]{1,40}$') { Write-Output 'usage: -Action Pause -Code <small letters and _ only, no digits>'; exit 2 }
     New-Item -ItemType Directory -Force -Path $dir | Out-Null
     # WS-1 (auditor 2026-10-25): well-known SIDs, never names -- a localized Windows (es-ES "Administradores",
     # "Usuarios") has no group called "Administrators", and an NTAccount name lookup throws there.
@@ -1455,13 +1638,26 @@ if ($NoVerify) {
             $resp = Invoke-WebRequest `
                 -Method POST `
                 -Uri "$BackendUrl/register_node" `
+                -MaximumRedirection 0 `
                 -Headers @{ "X-API-Key" = $ApiKey; "Content-Type" = "application/json" } `
                 -Body $verifyPayload `
                 -UseBasicParsing `
-                -TimeoutSec 10
+                -TimeoutSec 10 `
+                -ErrorAction SilentlyContinue
+            if ($null -eq $resp) { throw "no answer from register_node" }
+            # a redirect is the sentence at once, with the key on this call: no five tries (auditor MAIN 15:54:40Z a; PowerShell 5.1 gives the 302 back)
+            if ($resp.StatusCode -ge 300 -and $resp.StatusCode -lt 400) {
+                FailWithDiagnostic "Something between this computer and MeshEmbed answers in its place, a login page or a filter, for example. The handshake was answered with a redirect (HTTP $($resp.StatusCode)); nothing was sent on."
+            }
             if ($resp.StatusCode -eq 200) { $verifyOk = $true; break }
             $verifyError = "HTTP $($resp.StatusCode): $($resp.Content)"
         } catch {
+            # the key is on this call: a redirect is the sentence at once, no five tries (auditor MAIN 15:54:40Z a)
+            $hcode = 0
+            try { $hcode = [int]$_.Exception.Response.StatusCode } catch { }
+            if ($hcode -ge 300 -and $hcode -lt 400) {
+                FailWithDiagnostic "Something between this computer and MeshEmbed answers in its place, a login page or a filter, for example. The handshake was answered with a redirect (HTTP $hcode); nothing was sent on."
+            }
             $verifyError = $_.Exception.Message
         }
         Start-Sleep -Seconds 2
@@ -1518,6 +1714,7 @@ if (Test-NodePaused) {
     Write-Host "Node is online and polling for work. Check your operator dashboard." -ForegroundColor Green
 }
 
+Restore-InstallerQuickEdit
 if ($transcriptStarted) { try { Stop-Transcript | Out-Null } catch {} }
 if (-not (Hide-LogSecrets -Values @($InviteToken, $ApiKey))) {
     Write-Host "  The log could not be cleaned. Do not send it." -ForegroundColor Red
